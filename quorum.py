@@ -1,0 +1,1141 @@
+#!/usr/bin/env python3
+"""Durable Quorum round-1 runner."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+import yaml
+
+
+REPO_ROOT = Path(__file__).resolve().parent
+MODEL_REGISTRY_PATH = REPO_ROOT / "models.yaml"
+LEDGER_PATH = REPO_ROOT / "calibration" / "ledger.jsonl"
+OUTCOME_STATUSES = ("accepted", "partial", "rejected", "later-wrong", "pending")
+ASSESSED_PLACEHOLDER = "YYYY-MM-DD"
+PROFILE_CONFIG: dict[str, dict[str, object]] = {
+    "audit": {
+        "topology": "blind",
+        "auto_concordance": False,
+        "description": "Blind parallel contributors, raw outputs, human synthesis.",
+    },
+    "panel": {
+        "topology": "blind",
+        "auto_concordance": True,
+        "description": "Blind raw panel with clerical concordance scaffold, no final synthesis.",
+    },
+}
+
+
+@dataclass(frozen=True)
+class ModelDefinition:
+    label: str
+    provider: str
+    model: str
+    command_template: tuple[str, ...]
+    cost_tier: str
+    tool_policy: str
+    fallback_model: str | None = None
+    fallback_command_template: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class ModelRegistry:
+    models: dict[str, ModelDefinition]
+    default_contributors: tuple[str, ...]
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def question_hash(question: str) -> str:
+    return hashlib.sha256(question.encode("utf-8")).hexdigest()
+
+
+def make_run_id(question_sha: str) -> str:
+    return f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{question_sha[:8]}"
+
+
+def relative(path: Path, base: Path) -> str:
+    return path.relative_to(base).as_posix()
+
+
+def model_registry_path() -> Path:
+    override = os.environ.get("QUORUM_MODELS_PATH")
+    return Path(override) if override else MODEL_REGISTRY_PATH
+
+
+def ledger_path() -> Path:
+    override = os.environ.get("QUORUM_LEDGER_PATH")
+    return Path(override) if override else LEDGER_PATH
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"file not found: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"failed to parse JSON {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"JSON file must contain an object: {path}")
+    return data
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def require_string(value: Any, field: str, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"models.{label}.{field} must be a non-empty string")
+    return value
+
+
+def parse_command_template(value: Any, label: str, field: str = "command_template") -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"models.{label}.{field} must be a non-empty list")
+    if not all(isinstance(item, str) for item in value):
+        raise ValueError(f"models.{label}.{field} must contain only strings")
+    if not any("{prompt}" in item for item in value):
+        raise ValueError(f"models.{label}.{field} must contain {{prompt}}")
+    return tuple(value)
+
+
+def load_model_registry(path: Path | None = None) -> ModelRegistry:
+    resolved_path = path if path is not None else model_registry_path()
+    try:
+        data = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"model registry not found: {resolved_path}") from exc
+    except yaml.YAMLError as exc:
+        raise ValueError(f"failed to parse model registry {resolved_path}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("models.yaml must contain a mapping")
+    models_data = data.get("models")
+    defaults_data = data.get("defaults")
+    if not isinstance(models_data, dict) or not models_data:
+        raise ValueError("models.yaml must define a non-empty models mapping")
+    if not isinstance(defaults_data, dict):
+        raise ValueError("models.yaml must define defaults")
+
+    models: dict[str, ModelDefinition] = {}
+    for label, entry in models_data.items():
+        if not isinstance(label, str) or not label:
+            raise ValueError("model labels must be non-empty strings")
+        if not isinstance(entry, dict):
+            raise ValueError(f"models.{label} must be a mapping")
+        raw_fb_model = entry.get("fallback_model")
+        raw_fb_cmd = entry.get("fallback_command_template")
+        if (raw_fb_model is None) != (raw_fb_cmd is None):
+            raise ValueError(
+                f"models.{label} must define both fallback_model and fallback_command_template or neither"
+            )
+        fb_model = require_string(raw_fb_model, "fallback_model", label) if raw_fb_model is not None else None
+        fb_cmd = (
+            parse_command_template(raw_fb_cmd, label, "fallback_command_template")
+            if raw_fb_cmd is not None
+            else None
+        )
+        models[label] = ModelDefinition(
+            label=label,
+            provider=require_string(entry.get("provider"), "provider", label),
+            model=require_string(entry.get("model"), "model", label),
+            command_template=parse_command_template(entry.get("command_template"), label),
+            cost_tier=require_string(entry.get("cost_tier"), "cost_tier", label),
+            tool_policy=require_string(entry.get("tool_policy"), "tool_policy", label),
+            fallback_model=fb_model,
+            fallback_command_template=fb_cmd,
+        )
+
+    default_contributors = defaults_data.get("contributors")
+    if not isinstance(default_contributors, list) or not default_contributors:
+        raise ValueError("defaults.contributors must be a non-empty list")
+    if not all(isinstance(label, str) for label in default_contributors):
+        raise ValueError("defaults.contributors must contain only strings")
+    default_labels = tuple(default_contributors)
+    validate_model_selection(default_labels, models)
+    return ModelRegistry(models=models, default_contributors=default_labels)
+
+
+def parse_model_labels(model_arg: str | None, registry: ModelRegistry) -> tuple[str, ...]:
+    if model_arg is None:
+        return registry.default_contributors
+    labels = tuple(label.strip() for label in model_arg.split(","))
+    if not labels or any(not label for label in labels):
+        raise ValueError("--models must be a comma-separated list of model labels")
+    validate_model_selection(labels, registry.models)
+    return labels
+
+
+def validate_model_selection(labels: Sequence[str], models: dict[str, ModelDefinition]) -> None:
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    unknown: list[str] = []
+    for label in labels:
+        if label in seen and label not in duplicates:
+            duplicates.append(label)
+        seen.add(label)
+        if label not in models and label not in unknown:
+            unknown.append(label)
+    if unknown:
+        raise ValueError(f"unknown model label(s): {', '.join(unknown)}")
+    if duplicates:
+        raise ValueError(f"duplicate model label(s): {', '.join(duplicates)}")
+
+
+def write_templates(run_dir: Path, selected_labels: Sequence[str]) -> None:
+    (run_dir / "question-audit.md").write_text(
+        """# Question Audit
+
+Status: not recorded
+
+## Checklist
+
+- [ ] Carrier terms checked against authoritative project sources.
+- [ ] Implicit assumptions checked against authoritative sources.
+- [ ] Prompt allows reframing and challenges implicit assumptions.
+- [ ] Imprecise technical terms checked against documentation.
+- [ ] Upstream conclusions and adjacent constraints labeled by epistemic status.
+- [ ] Double-interpretation phrasing split into precise propositions.
+
+## Notes
+
+Not recorded.
+""",
+        encoding="utf-8",
+    )
+    contributor_notes = "\n".join(f"- {label}:" for label in selected_labels)
+    (run_dir / "outcome.md").write_text(
+        f"""# Outcome
+
+Status: accepted | partial | rejected | later-wrong | pending
+Assessed: YYYY-MM-DD
+Key Contributor: none
+
+## What Was Useful
+
+Pending.
+
+## What Was Wrong Or Misleading
+
+Pending.
+
+## Key Insight
+
+Pending.
+
+## Contributor Notes
+
+{contributor_notes}
+
+## Follow-Up
+
+Pending.
+""",
+        encoding="utf-8",
+    )
+
+
+def substitute_prompt(argv: Sequence[str], prompt: str) -> list[str]:
+    quorum_root = str(REPO_ROOT)
+    return [item.replace("{quorum_root}", quorum_root).replace("{prompt}", prompt) for item in argv]
+
+
+def command_for(model: ModelDefinition, prompt: str) -> tuple[list[str], list[str]]:
+    test_override = os.environ.get(f"QUORUM_TEST_CMD_{model.label}")
+    if test_override:
+        argv = shlex.split(test_override)
+        return argv, argv
+
+    model_override = os.environ.get(f"QUORUM_MODEL_CMD_{model.label}")
+    if model_override:
+        template = shlex.split(model_override)
+        if any("{prompt}" in item for item in template):
+            return substitute_prompt(template, prompt), template
+        return [*substitute_prompt(template, prompt), prompt], [*template, "{prompt}"]
+
+    return substitute_prompt(model.command_template, prompt), list(model.command_template)
+
+
+def fallback_command_for(model: ModelDefinition, prompt: str) -> tuple[list[str], list[str]] | None:
+    test_fb_override = os.environ.get(f"QUORUM_TEST_FALLBACK_CMD_{model.label}")
+    if test_fb_override:
+        argv = shlex.split(test_fb_override)
+        return argv, argv
+
+    if os.environ.get(f"QUORUM_TEST_CMD_{model.label}") or os.environ.get(f"QUORUM_MODEL_CMD_{model.label}"):
+        return None
+
+    if model.fallback_command_template is None:
+        return None
+
+    return substitute_prompt(model.fallback_command_template, prompt), list(model.fallback_command_template)
+
+
+def should_isolate_cwd(model: ModelDefinition, run_dir: Path) -> bool:
+    if model.tool_policy == "no_tools":
+        return True
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return True
+    resolved_run_dir = run_dir.resolve()
+    return cwd == resolved_run_dir or resolved_run_dir in cwd.parents
+
+
+def contributor_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_PAGER"] = "cat"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_COUNT"] = "2"
+    env["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+    env["GIT_CONFIG_VALUE_0"] = "false"
+    env["GIT_CONFIG_KEY_1"] = "core.hooksPath"
+    env["GIT_CONFIG_VALUE_1"] = "/dev/null"
+    env["PAGER"] = "cat"
+    return env
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+_BWRAP_LOCK = threading.Lock()
+_BWRAP_CHECKED_PATH: str | None = None
+
+
+def _bwrap_install_command() -> list[str] | None:
+    pkg_managers: tuple[tuple[str, list[str]], ...] = (
+        ("apt-get", ["apt-get", "install", "-y", "bubblewrap"]),
+        ("dnf", ["dnf", "install", "-y", "bubblewrap"]),
+        ("pacman", ["pacman", "-S", "--noconfirm", "bubblewrap"]),
+        ("apk", ["apk", "add", "bubblewrap"]),
+        ("zypper", ["zypper", "--non-interactive", "install", "bubblewrap"]),
+    )
+    pkg_cmd: list[str] | None = None
+    for binary, cmd in pkg_managers:
+        if shutil.which(binary) is not None:
+            pkg_cmd = cmd
+            break
+    if pkg_cmd is None:
+        return None
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return pkg_cmd
+
+    agent_sudo = shutil.which("agent-sudo")
+    if agent_sudo is None:
+        local_agent_sudo = Path.home() / ".local" / "bin" / "agent-sudo"
+        if local_agent_sudo.is_file():
+            agent_sudo = str(local_agent_sudo)
+    if agent_sudo is not None:
+        return [
+            agent_sudo,
+            "-r",
+            "Install bubblewrap (bwrap) for Quorum read-only contributor sandboxing",
+            *pkg_cmd,
+        ]
+
+    if shutil.which("sudo") is not None:
+        return ["sudo", *pkg_cmd]
+
+    if shutil.which("pkexec") is not None:
+        return ["pkexec", *pkg_cmd]
+
+    return None
+
+
+def ensure_bwrap() -> str | None:
+    global _BWRAP_CHECKED_PATH
+    if os.environ.get("QUORUM_DISABLE_BWRAP") == "1":
+        return None
+
+    with _BWRAP_LOCK:
+        if _BWRAP_CHECKED_PATH and Path(_BWRAP_CHECKED_PATH).exists():
+            return _BWRAP_CHECKED_PATH
+
+        found = shutil.which("bwrap")
+        if found is not None:
+            _BWRAP_CHECKED_PATH = found
+            return found
+
+        if sys.platform == "linux" and os.environ.get("QUORUM_AUTO_INSTALL_BWRAP", "1") != "0":
+            install_cmd = _bwrap_install_command()
+            if install_cmd is not None:
+                print(
+                    f"bwrap not found; attempting automatic installation via: {' '.join(install_cmd)}",
+                    file=sys.stderr,
+                )
+                subprocess.run(install_cmd, check=False)
+                found = shutil.which("bwrap")
+                if found is not None:
+                    _BWRAP_CHECKED_PATH = found
+                    return found
+
+        raise RuntimeError(
+            "bwrap (bubblewrap) is required for read-only contributor isolation and could not be "
+            "found or installed automatically. Install package 'bubblewrap' or set "
+            "QUORUM_DISABLE_BWRAP=1 to bypass."
+        )
+
+
+def build_bwrap_argv(argv: Sequence[str], run_dir: Path, target_cwd: Path) -> list[str]:
+    bwrap_bin = ensure_bwrap()
+    if bwrap_bin is None:
+        return list(argv)
+
+    resolved_cwd = target_cwd.resolve()
+    resolved_repo = REPO_ROOT.resolve()
+    resolved_run_dir = run_dir.resolve()
+    tmp_root = Path("/tmp").resolve()
+    home = Path.home().resolve()
+    runner_name = Path(argv[0]).name if argv else ""
+
+    bwrap_cmd: list[str] = [
+        bwrap_bin,
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        str(tmp_root),
+    ]
+
+    exposed_tmp_roots: list[Path] = []
+    if _is_under(resolved_cwd, tmp_root) and resolved_cwd != tmp_root:
+        bwrap_cmd.extend(["--ro-bind", str(resolved_cwd), str(resolved_cwd)])
+        exposed_tmp_roots.append(resolved_cwd)
+
+    if (
+        _is_under(resolved_repo, tmp_root)
+        and resolved_repo != tmp_root
+        and not _is_under(resolved_repo, resolved_cwd)
+    ):
+        bwrap_cmd.extend(["--ro-bind", str(resolved_repo), str(resolved_repo)])
+        exposed_tmp_roots.append(resolved_repo)
+
+    runner_agent_dir: dict[str, Path] = {
+        "pi": home / ".pi" / "agent",
+        "claude": home / ".claude",
+        "codex": home / ".codex",
+    }
+    agent_dir = runner_agent_dir.get(runner_name)
+    if agent_dir is not None and agent_dir.is_dir():
+        resolved_agent_dir = agent_dir.resolve()
+        if not _is_under(resolved_agent_dir, tmp_root):
+            bwrap_cmd.extend(["--bind", str(resolved_agent_dir), str(resolved_agent_dir)])
+
+    masked_candidates = (
+        home / ".pi" / "agent" / "sessions",
+        home / ".claude" / "projects",
+        home / ".claude" / "todos",
+        home / ".claude" / "shell-snapshots",
+        home / ".codex" / "memories",
+        home / ".codex" / "sessions",
+        home / ".codex" / "archived_sessions",
+        home / ".local" / "share" / "agent-memory",
+        resolved_repo / "history",
+        resolved_repo / "calibration",
+        resolved_run_dir,
+    )
+    seen_masks: set[Path] = set()
+    for candidate in masked_candidates:
+        if not candidate.is_dir():
+            continue
+        masked = candidate.resolve()
+        if masked in seen_masks:
+            continue
+        seen_masks.add(masked)
+        if _is_under(masked, tmp_root):
+            if any(_is_under(masked, exposed) and masked != exposed for exposed in exposed_tmp_roots):
+                bwrap_cmd.extend(["--tmpfs", str(masked)])
+        else:
+            bwrap_cmd.extend(["--tmpfs", str(masked)])
+
+    inner_argv = list(argv)
+    if runner_name == "codex":
+        transformed: list[str] = []
+        idx = 0
+        while idx < len(inner_argv):
+            token = inner_argv[idx]
+            if token in {"-s", "--sandbox"} and idx + 1 < len(inner_argv) and inner_argv[idx + 1] == "read-only":
+                transformed.extend(["-s", "danger-full-access"])
+                idx += 2
+            elif token in {"-s=read-only", "--sandbox=read-only"}:
+                transformed.extend(["-s", "danger-full-access"])
+                idx += 1
+            else:
+                transformed.append(token)
+                idx += 1
+        inner_argv = transformed
+
+    bwrap_cmd.append("--")
+    bwrap_cmd.extend(inner_argv)
+    return bwrap_cmd
+
+
+def _execute_argv(argv: Sequence[str], model: ModelDefinition, run_dir: Path, target_output: Path) -> int:
+    exit_code = 127
+    try:
+        if not argv:
+            raise OSError("empty command")
+        if shutil.which(argv[0]) is None and not Path(argv[0]).exists():
+            raise FileNotFoundError(2, "command not found", argv[0])
+        env = contributor_env()
+        with target_output.open("w", encoding="utf-8") as output_file:
+            if should_isolate_cwd(model, run_dir):
+                with tempfile.TemporaryDirectory(prefix=f"quorum-{model.label}-") as isolated_cwd:
+                    isolated_path = Path(isolated_cwd)
+                    effective_argv = build_bwrap_argv(argv, run_dir, isolated_path)
+                    completed = subprocess.run(
+                        effective_argv,
+                        cwd=isolated_cwd,
+                        env=env,
+                        stdout=output_file,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        check=False,
+                    )
+            else:
+                cwd_path = Path.cwd().resolve()
+                effective_argv = build_bwrap_argv(argv, run_dir, cwd_path)
+                completed = subprocess.run(
+                    effective_argv,
+                    cwd=str(cwd_path),
+                    env=env,
+                    stdout=output_file,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    check=False,
+                )
+        exit_code = completed.returncode
+    except FileNotFoundError as exc:
+        target_output.write_text(f"ERROR: command not found: {exc.filename}\n", encoding="utf-8")
+    except (OSError, RuntimeError) as exc:
+        target_output.write_text(f"ERROR: failed to run {' '.join(argv)}: {exc}\n", encoding="utf-8")
+        exit_code = 126
+    return exit_code
+
+
+def _is_quota_or_failed_output(exit_code: int, output_path: Path) -> bool:
+    if exit_code != 0:
+        return True
+    try:
+        text = output_path.read_text(encoding="utf-8", errors="replace").lstrip()
+    except OSError:
+        return True
+    if not text:
+        return True
+    return text.startswith('{"error":')
+
+
+def run_contributor(
+    model: ModelDefinition,
+    prompt: str,
+    run_dir: Path,
+    output_path: Path | None = None,
+    status_path: Path | None = None,
+) -> dict[str, object]:
+    resolved_output = output_path if output_path is not None else run_dir / "raw" / f"{model.label}.txt"
+    resolved_status = status_path if status_path is not None else run_dir / "statuses" / f"{model.label}.status"
+    argv, redacted_argv = command_for(model, prompt)
+
+    started = time.monotonic()
+    exit_code = _execute_argv(argv, model, run_dir, resolved_output)
+
+    effective_model = model.model
+    effective_redacted_argv = redacted_argv
+    fallback_used = False
+    primary_exit_code: int | None = None
+    primary_failed_rel: str | None = None
+
+    fb_pair = fallback_command_for(model, prompt)
+    if fb_pair is not None and model.fallback_model and _is_quota_or_failed_output(exit_code, resolved_output):
+        primary_exit_code = exit_code
+        primary_failed_path = resolved_output.with_name(f"{model.label}.primary_failed.txt")
+        shutil.copyfile(resolved_output, primary_failed_path)
+        primary_failed_rel = relative(primary_failed_path, run_dir)
+
+        fb_argv, fb_redacted_argv = fb_pair
+        exit_code = _execute_argv(fb_argv, model, run_dir, resolved_output)
+        effective_model = model.fallback_model
+        effective_redacted_argv = fb_redacted_argv
+        fallback_used = True
+
+    elapsed = time.monotonic() - started
+    if fallback_used:
+        status_line = (
+            f"{model.label} done: rc={exit_code} elapsed={elapsed:.3f}s "
+            f"(fallback={effective_model} primary_model={model.model} primary_rc={primary_exit_code})\n"
+        )
+    else:
+        status_line = f"{model.label} done: rc={exit_code} elapsed={elapsed:.3f}s\n"
+    resolved_status.write_text(status_line, encoding="utf-8")
+
+    result: dict[str, object] = {
+        "label": model.label,
+        "provider": model.provider,
+        "requested_model": model.model,
+        "model": effective_model,
+        "fallback_used": fallback_used,
+        "fallback_model": model.fallback_model,
+        "cost_tier": model.cost_tier,
+        "tool_policy": model.tool_policy,
+        "command_template": effective_redacted_argv,
+        "command": effective_redacted_argv,
+        "output": relative(resolved_output, run_dir),
+        "status": relative(resolved_status, run_dir),
+        "output_path": relative(resolved_output, run_dir),
+        "status_path": relative(resolved_status, run_dir),
+        "exit_code": exit_code,
+        "elapsed_seconds": round(elapsed, 3),
+    }
+    if fallback_used:
+        result["primary_exit_code"] = primary_exit_code
+        result["primary_output"] = primary_failed_rel
+    return result
+
+
+def build_manifest(
+    run_id: str,
+    created_at: str,
+    q_hash: str,
+    run_dir: Path,
+    results: Sequence[dict[str, object]],
+    profile: str,
+) -> dict[str, object]:
+    contributors = {str(result["label"]): result for result in results}
+    labels = [str(result["label"]) for result in results]
+    profile_settings = PROFILE_CONFIG[profile]
+    return {
+        "run_id": run_id,
+        "created_at": created_at,
+        "question_hash": f"sha256:{q_hash}",
+        "profile": profile,
+        "profile_settings": profile_settings,
+        "topology": str(profile_settings["topology"]),
+        "question_file": "question.txt",
+        "question_audit_file": "question-audit.md",
+        "artifacts": {
+            "question": "question.txt",
+            "question_audit": "question-audit.md",
+            "synthesis": "synthesis.md",
+            "concordance": "concordance.json",
+            "outcome": "outcome.md",
+            "run_manifest": "run.json",
+            "raw": {label: f"raw/{label}.txt" for label in labels},
+            "statuses": {label: f"statuses/{label}.status" for label in labels},
+        },
+        "models": list(results),
+        "contributors": contributors,
+    }
+
+
+def parse_prefixed_field(lines: Sequence[str], prefix: str) -> str:
+    for line in lines:
+        if line.startswith(prefix):
+            return line[len(prefix) :].strip()
+    raise ValueError(f"outcome.md is missing {prefix.rstrip(':')}")
+
+
+def parse_optional_prefixed_field(lines: Sequence[str], prefix: str, default: str) -> str:
+    for line in lines:
+        if line.startswith(prefix):
+            return line[len(prefix) :].strip()
+    return default
+
+
+def parse_markdown_sections(text: str) -> tuple[list[str], dict[str, str]]:
+    header: list[str] = []
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            current = line[3:].strip()
+            sections[current] = []
+            continue
+        if current is None:
+            header.append(line)
+        else:
+            sections[current].append(line)
+    return header, {name: "\n".join(lines).strip() for name, lines in sections.items()}
+
+
+def require_completed_section(sections: dict[str, str], name: str) -> str:
+    value = sections.get(name, "").strip()
+    if not value or value == "Pending.":
+        raise ValueError(f"outcome.md section is incomplete: {name}")
+    return value
+
+
+def parse_contributor_notes(text: str, labels: Sequence[str]) -> dict[str, str]:
+    notes: dict[str, list[str]] = {}
+    current_label: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("- "):
+            item = stripped[2:]
+            if ":" not in item:
+                raise ValueError("contributor notes must use '- label: note' lines")
+            label, note = item.split(":", 1)
+            label = label.strip()
+            if label not in labels:
+                raise ValueError(f"contributor note references unknown model label: {label}")
+            current_label = label
+            notes.setdefault(label, [])
+            note = note.strip()
+            if note:
+                notes[label].append(note)
+            continue
+        if current_label is None:
+            raise ValueError("contributor note continuation appears before a contributor label")
+        notes[current_label].append(stripped)
+
+    for label in labels:
+        notes.setdefault(label, [])
+    return {label: "\n".join(lines).strip() for label, lines in notes.items()}
+
+
+def parse_outcome(outcome_path: Path, labels: Sequence[str]) -> dict[str, Any]:
+    try:
+        text = outcome_path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ValueError(f"outcome file not found: {outcome_path}") from exc
+
+    header, sections = parse_markdown_sections(text)
+    status = parse_prefixed_field(header, "Status:")
+    if "|" in status:
+        raise ValueError("outcome.md Status still contains the template options")
+    if status not in OUTCOME_STATUSES:
+        raise ValueError(f"outcome.md Status must be one of: {', '.join(OUTCOME_STATUSES)}")
+    if status == "pending":
+        raise ValueError("outcome.md Status must be updated from pending before eval")
+
+    assessed_at = parse_prefixed_field(header, "Assessed:")
+    if assessed_at == ASSESSED_PLACEHOLDER:
+        raise ValueError("outcome.md Assessed must be updated from YYYY-MM-DD before eval")
+    try:
+        datetime.strptime(assessed_at, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("outcome.md Assessed must use YYYY-MM-DD") from exc
+
+    key_contributor = parse_optional_prefixed_field(header, "Key Contributor:", "none")
+    if key_contributor.lower() in {"", "none", "null"}:
+        key_contributor_value: str | None = None
+    elif key_contributor in labels:
+        key_contributor_value = key_contributor
+    else:
+        raise ValueError(f"outcome.md Key Contributor must be one of: {', '.join(labels)}, none")
+
+    useful = require_completed_section(sections, "What Was Useful")
+    wrong = require_completed_section(sections, "What Was Wrong Or Misleading")
+    key_insight = require_completed_section(sections, "Key Insight")
+    contributor_notes = parse_contributor_notes(sections.get("Contributor Notes", ""), labels)
+    follow_up = sections.get("Follow-Up", "").strip()
+
+    return {
+        "assessed_at": assessed_at,
+        "status": status,
+        "key_contributor": key_contributor_value,
+        "key_insight": key_insight,
+        "notes": {
+            "what_was_useful": useful,
+            "what_was_wrong_or_misleading": wrong,
+            "follow_up": None if not follow_up or follow_up == "Pending." else follow_up,
+        },
+        "contributor_notes": contributor_notes,
+    }
+
+
+def ledger_entries(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"failed to parse ledger line {line_number}: {exc}") from exc
+        if not isinstance(entry, dict):
+            raise ValueError(f"ledger line {line_number} must contain a JSON object")
+        entries.append(entry)
+    return entries
+
+
+def build_ledger_entry(run_dir: Path, manifest: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any]:
+    run_id = manifest.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("run.json is missing run_id")
+    models = manifest.get("models")
+    if not isinstance(models, list):
+        raise ValueError("run.json is missing models array")
+    model_labels: list[str] = []
+    for item in models:
+        if not isinstance(item, dict) or not isinstance(item.get("label"), str):
+            raise ValueError("run.json models entries must include labels")
+        model_labels.append(str(item["label"]))
+
+    question_hash_value = manifest.get("question_hash")
+    if not isinstance(question_hash_value, str):
+        raise ValueError("run.json is missing question_hash")
+    topology = manifest.get("topology")
+    if not isinstance(topology, str):
+        raise ValueError("run.json is missing topology")
+
+    return {
+        "run_id": run_id,
+        "ledgered_at": utc_now(),
+        "assessed_at": outcome["assessed_at"],
+        "status": outcome["status"],
+        "question_hash": question_hash_value,
+        "topology": topology,
+        "models": model_labels,
+        "key_contributor": outcome["key_contributor"],
+        "key_insight": outcome["key_insight"],
+        "notes": outcome["notes"],
+        "contributor_notes": outcome["contributor_notes"],
+        "source_run_dir": str(run_dir),
+    }
+
+
+def eval_run(run_dir: Path) -> int:
+    if not run_dir.is_dir():
+        print(f"ERROR: run directory not found: {run_dir}", file=sys.stderr)
+        return 1
+    try:
+        manifest = read_json(run_dir / "run.json")
+        models = manifest.get("models")
+        if not isinstance(models, list):
+            raise ValueError("run.json is missing models array")
+        labels = tuple(str(item["label"]) for item in models if isinstance(item, dict) and "label" in item)
+        if len(labels) != len(models):
+            raise ValueError("run.json models entries must include labels")
+        outcome = parse_outcome(run_dir / "outcome.md", labels)
+        entry = build_ledger_entry(run_dir, manifest, outcome)
+        destination = ledger_path()
+        existing = ledger_entries(destination)
+        if any(item.get("run_id") == entry["run_id"] for item in existing):
+            raise ValueError(f"ledger already contains run_id: {entry['run_id']}")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("a", encoding="utf-8") as ledger_file:
+        ledger_file.write(json.dumps(entry, sort_keys=True) + "\n")
+    print(f"Appended ledger entry: {destination}")
+    print(f"Run ID: {entry['run_id']}")
+    return 0
+
+
+def model_labels_from_manifest(manifest: dict[str, Any]) -> tuple[str, ...]:
+    models = manifest.get("models")
+    if not isinstance(models, list):
+        raise ValueError("run.json is missing models array")
+    labels: list[str] = []
+    for item in models:
+        if not isinstance(item, dict) or not isinstance(item.get("label"), str):
+            raise ValueError("run.json models entries must include labels")
+        labels.append(str(item["label"]))
+    return tuple(labels)
+
+
+def source_documents(run_dir: Path, manifest: dict[str, Any]) -> list[dict[str, object]]:
+    sources: list[dict[str, object]] = []
+    contributors = manifest.get("contributors")
+    if not isinstance(contributors, dict):
+        raise ValueError("run.json is missing contributors object")
+    for label in model_labels_from_manifest(manifest):
+        contributor = contributors.get(label)
+        if not isinstance(contributor, dict):
+            raise ValueError(f"run.json contributors is missing {label}")
+        output_path = contributor.get("output") or contributor.get("output_path")
+        status_path = contributor.get("status") or contributor.get("status_path")
+        if not isinstance(output_path, str) or not isinstance(status_path, str):
+            raise ValueError(f"run.json contributor {label} is missing output/status paths")
+        raw_file = run_dir / output_path
+        status_file = run_dir / status_path
+        if not raw_file.is_file():
+            raise ValueError(f"raw output not found for {label}: {raw_file}")
+        if not status_file.is_file():
+            raise ValueError(f"status file not found for {label}: {status_file}")
+        sources.append(
+            {
+                "label": label,
+                "output": output_path,
+                "status": status_path,
+                "citation": f"{label}:{output_path}",
+                "bytes": raw_file.stat().st_size,
+                "exit_code": contributor.get("exit_code"),
+            }
+        )
+    return sources
+
+
+def build_concordance(run_dir: Path, manifest: dict[str, Any]) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "created_at": utc_now(),
+        "run_id": manifest.get("run_id"),
+        "mode": "clerical_scaffold",
+        "warning": "No claims are generated here. Human synthesis must audit raw outputs directly.",
+        "source_documents": source_documents(run_dir, manifest),
+        "agreement_candidates": [],
+        "material_disagreements": [],
+        "unique_claims": [],
+        "unsupported_claims": [],
+        "possible_next_rounds": [],
+    }
+
+
+def write_synthesis_scaffold(run_dir: Path, manifest: dict[str, Any], concordance_path: Path) -> None:
+    sources = source_documents(run_dir, manifest)
+    raw_lines = "\n".join(f"- `{source['citation']}`" for source in sources)
+    run_id = manifest.get("run_id", "unknown")
+    (run_dir / "synthesis.md").write_text(
+        f"""# Synthesis
+
+Run: `{run_id}`
+
+Concordance scaffold: `{relative(concordance_path, run_dir)}`
+
+## Convergences
+
+Pending human synthesis. Per bullet: k/n agreeing at blind round 1 (≈ effective votes, n_eff = k/(1+(k−1)·0.4) until measured), cheapest refutation test, status (opinion convergence | verified). Unanimity is a shared-blind-spot alert, not certainty.
+
+## Divergences
+
+Pending human synthesis.
+
+## Draft, audit me
+
+Pending human synthesis.
+
+## Verbatim
+
+{raw_lines}
+""",
+        encoding="utf-8",
+    )
+
+
+def judge_run(run_dir: Path) -> int:
+    if not run_dir.is_dir():
+        print(f"ERROR: run directory not found: {run_dir}", file=sys.stderr)
+        return 1
+    try:
+        manifest = read_json(run_dir / "run.json")
+        concordance = build_concordance(run_dir, manifest)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    concordance_path = run_dir / "concordance.json"
+    write_json(concordance_path, concordance)
+    write_synthesis_scaffold(run_dir, manifest, concordance_path)
+    print(f"Wrote concordance: {concordance_path}")
+    print(f"Wrote synthesis scaffold: {run_dir / 'synthesis.md'}")
+    return 0
+
+
+def parse_profile(profile: str) -> str:
+    if profile not in PROFILE_CONFIG:
+        raise ValueError(f"unknown profile: {profile}")
+    return profile
+
+
+def run(
+    question_file: Path,
+    output_dir: Path | None,
+    model_arg: str | None,
+    profile_arg: str,
+    force: bool = False,
+) -> int:
+    if not question_file.is_file():
+        print(f"ERROR: question file not found: {question_file}", file=sys.stderr)
+        return 1
+    try:
+        profile = parse_profile(profile_arg)
+        registry = load_model_registry()
+        selected_labels = parse_model_labels(model_arg, registry)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    question = question_file.read_text(encoding="utf-8")
+    q_hash = question_hash(question)
+    run_id = make_run_id(q_hash)
+    created_at = utc_now()
+    run_dir = output_dir if output_dir is not None else REPO_ROOT / "history" / run_id
+
+    if not force and ((run_dir / "run.json").exists() or (run_dir / "outcome.md").exists()):
+        print(
+            f"ERROR: output directory already contains a run (use --force to overwrite): {run_dir}",
+            file=sys.stderr,
+        )
+        return 1
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "raw").mkdir(exist_ok=True)
+    (run_dir / "statuses").mkdir(exist_ok=True)
+    shutil.copyfile(question_file, run_dir / "question.txt")
+    write_templates(run_dir, selected_labels)
+
+    print(f"Quorum workdir: {run_dir}")
+    print(f"Run ID: {run_id}")
+    print(f"Question: {question[:200]}...")
+    print("---")
+
+    results: list[dict[str, object]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected_labels)) as executor:
+        futures = [
+            executor.submit(run_contributor, registry.models[label], question, run_dir)
+            for label in selected_labels
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            results.append(future.result())
+
+    results.sort(key=lambda item: selected_labels.index(str(item["label"])))
+    manifest = build_manifest(run_id, created_at, q_hash, run_dir, results, profile)
+    write_json(run_dir / "run.json", manifest)
+
+    if PROFILE_CONFIG[profile]["auto_concordance"]:
+        concordance = build_concordance(run_dir, manifest)
+        concordance_path = run_dir / "concordance.json"
+        write_json(concordance_path, concordance)
+        write_synthesis_scaffold(run_dir, manifest, concordance_path)
+
+    for label in selected_labels:
+        status_path = run_dir / "statuses" / f"{label}.status"
+        if status_path.is_file():
+            print(status_path.read_text(encoding="utf-8").rstrip())
+
+    print("---")
+    print("Outputs:")
+    for label in selected_labels:
+        output_path = run_dir / "raw" / f"{label}.txt"
+        print(f"{output_path.stat().st_size} {output_path}")
+    print("")
+    print(f"Workdir: {run_dir}")
+
+    if all(int(item["exit_code"]) != 0 for item in results):
+        print("ERROR: all contributors failed", file=sys.stderr)
+        return 1
+    return 0
+
+
+def round_run(round_dir: Path) -> int:
+    if not round_dir.is_dir():
+        print(f"ERROR: round directory not found: {round_dir}", file=sys.stderr)
+        return 1
+    prompt_files = sorted(round_dir.glob("*.prompt.txt"))
+    if not prompt_files:
+        print(f"ERROR: no *.prompt.txt in {round_dir}", file=sys.stderr)
+        return 1
+    try:
+        registry = load_model_registry()
+        labels = tuple(pf.name[: -len(".prompt.txt")] for pf in prompt_files)
+        validate_model_selection(labels, registry.models)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Round dir: {round_dir}")
+    results: list[dict[str, object]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(prompt_files)) as executor:
+        futures = [
+            executor.submit(
+                run_contributor,
+                registry.models[pf.name[: -len(".prompt.txt")]],
+                pf.read_text(encoding="utf-8"),
+                round_dir,
+                round_dir / f"{pf.name[: -len('.prompt.txt')]}.txt",
+                round_dir / f".{pf.name[: -len('.prompt.txt')]}.status",
+            )
+            for pf in prompt_files
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            results.append(future.result())
+
+    print("--- round complete")
+    for label in labels:
+        status_file = round_dir / f".{label}.status"
+        if status_file.is_file():
+            print(status_file.read_text(encoding="utf-8").rstrip())
+    print("Outputs:")
+    for label in labels:
+        out_file = round_dir / f"{label}.txt"
+        if out_file.is_file():
+            print(f"{out_file.stat().st_size} {out_file}")
+
+    if all(int(item["exit_code"]) != 0 for item in results):
+        print("ERROR: all contributors failed", file=sys.stderr)
+        return 1
+    return 0
+
+
+def parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="quorum.py")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    run_parser = subparsers.add_parser("run", help="run blind round-1 quorum")
+    run_parser.add_argument("--models", help="comma-separated model labels to run")
+    run_parser.add_argument("--profile", choices=tuple(PROFILE_CONFIG), default="audit")
+    run_parser.add_argument("--force", action="store_true", help="overwrite existing run directory")
+    run_parser.add_argument("question_file", type=Path)
+    run_parser.add_argument("output_dir", nargs="?", type=Path)
+    round_parser = subparsers.add_parser("round", help="run round-2 prompts (<label>.prompt.txt) in parallel")
+    round_parser.add_argument("round_dir", type=Path)
+    eval_parser = subparsers.add_parser("eval", help="append human outcome to calibration ledger")
+    eval_parser.add_argument("run_dir", type=Path)
+    judge_parser = subparsers.add_parser("judge", help="write clerical concordance scaffold")
+    judge_parser.add_argument("run_dir", type=Path)
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.command == "run":
+        return run(args.question_file, args.output_dir, args.models, args.profile, force=args.force)
+    if args.command == "round":
+        return round_run(args.round_dir)
+    if args.command == "eval":
+        return eval_run(args.run_dir)
+    if args.command == "judge":
+        return judge_run(args.run_dir)
+    raise AssertionError(f"unhandled command: {args.command}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

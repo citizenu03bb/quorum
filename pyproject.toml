@@ -1,0 +1,28 @@
+[project]
+name = "agent-quorum"
+version = "1.1.0"
+description = "Blind multi-LLM deliberation, divergence mapping, and empirical calibration runner for high-entropy architectural decisions"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    {name = "Patrick Kappeler", email = "58693036+citizenu03bb@users.noreply.github.com"}
+]
+license = "MIT"
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+quorum = "quorum:main"
+
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["quorum"]

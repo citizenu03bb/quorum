@@ -1,0 +1,176 @@
+# Quorum
+
+Blind multi-LLM deliberation, divergence mapping, and empirical calibration runner for high-entropy architectural and methodological decisions.
+
+## Why
+
+Single-model consultations suffer from framing absorption, correlated blind spots, and premature convergence. Standard multi-agent debate frameworks often make this worse by letting agents read each other immediately or collapsing disagreement through majority voting.
+
+Quorum enforces four structural invariants:
+
+1. **Pre-launch question audit**: Before invoking any model, the question is audited against authoritative project specifications to eliminate smuggled assumptions, unverified carrier terms, and double-interpretation phrasing.
+2. **Blind, isolated Round 1 with read-only repo & Git harnesses**: Every contributor model runs in parallel inside a `bwrap --ro-bind / /` read-only kernel sandbox (which masks `run_dir`, `history/`, `calibration/`, and agent memory directories via `--tmpfs` and sets `GIT_OPTIONAL_LOCKS=0`), equipped with strictly read-only file and Git inspection tools (`pi --tools read,grep,find,ls,git --extension git-readonly.ts`, `codex exec -s read-only`, `claude --safe-mode --tools Read,Grep,Glob,Bash --allowedTools ...`).
+3. **No voting or averaging**: Synthesis maps convergences and substantive divergences across 4 auditable layers (Convergences, Key Divergences, Opinionated Synthesizer Draft, and Verbatim citations). Crucially, **the synthesizer never contributes to the same run**.
+4. **Empirical outcome ledger**: After real-world validation, human outcomes (`accepted`, `partial`, `rejected`, `later-wrong`) are recorded in `outcome.md` and appended to a local JSONL calibration ledger (`calibration/ledger.jsonl`).
+
+## Architecture & Workflow
+
+```text
+  Question File ──► Pre-Launch Question Audit (question-audit.md)
+                                │
+                                ▼
+             ┌──────────────────────────────────────┐
+             │      Round 1: Blind Parallel Run     │
+             │        (quorum.py run / quorum.sh)   │
+             └──────────────────┬───────────────────┘
+                                │
+     ┌──────────┬──────────┬────┴─────┬──────────┬──────────┐
+     ▼          ▼          ▼          ▼          ▼          ▼
+  Gemini     Codex     Mistral      Opus     DeepSeek      GLM     (+ Kimi, Qwen,
+ (4-argon) (6.1-sol)  (large-4)   (Claude)   (flash)   (zai-glm)    Grok, MiniMax)
+     │          │          │          │          │          │
+     └──────────┴──────────┴────┬─────┴──────────┴──────────┘
+                                │
+                                ▼
+             raw/<label>.txt + statuses/<label>.status
+                       + run.json manifest
+                                │
+                                ▼
+             Clerical Concordance Scaffold (quorum.py judge)
+                  + 4-Layer Human/Synthesizer Audit
+                                │
+                                ▼
+             Post-Execution Evaluation (quorum.py eval)
+                    ──► calibration/ledger.jsonl
+```
+
+## Default Contributor Lineup
+
+Defined in [`models.yaml`](models.yaml) (all wrapped in `bwrap --ro-bind / /` with `GIT_OPTIONAL_LOCKS=0` when `bwrap` is installed):
+
+| Label | Provider | Default Model | Fallback (Quota/Error) | Read-Only File & Git Harness (`tool_policy: repo_tools`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `gemini` | `google` | `gemini-4-argon` | `gemini-3.8-flash` | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+| `codex` | `openai-codex` | `gpt-6.1-sol` | — | `codex exec -s read-only` |
+| `mistral` | `mistral` | `mistral-large-4` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+| `opus` | `anthropic` | `opus` | — | `claude --safe-mode --tools Read,Grep,Glob,Bash --allowedTools "Bash(git ...)"` |
+| `deepseek` | `deepseek` | `deepseek-flash` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+| `glm` | `mistral` | `zai-glm-latest` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+| `kimi` | `openrouter` | `moonshotai/kimi-k3.1-pro` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+| `qwen` | `openrouter` | `qwen/qwen3.8-max-prime` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+| `grok` | `openrouter` | `x-ai/grok-4.7` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+| `minimax` | `openrouter` | `minimax/minimax-m3` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+
+Additional model aliases available via `--models`: `openai`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-5.5`, `gemini-4-argon`, `gemini-3.8-flash`, `kimi-k3`, `mistral-large-4`, `mistral-large-latest`, `zai-glm-latest`, `zai-glm`.
+
+> **Synthesizer ≠ Contributor Invariant**: When an agent (e.g., Claude Opus or Gemini) orchestrates Quorum and synthesizes the 4-layer report, it should exclude its own model family from the contributor lineup via `--models` (for example, `--models gemini,codex,mistral,deepseek,glm,kimi,qwen,grok,minimax` when Claude synthesizes) to prevent self-favoring bias.
+
+## Installation
+
+Requires Python 3.10+, `PyYAML`, and the underlying CLI runners configured in `models.yaml` (`pi`, `codex`, `claude`).
+
+```bash
+git clone https://github.com/citizenu03bb/quorum.git
+cd quorum
+python3 -m pip install pyyaml
+```
+
+To expose Quorum as an agent skill in Claude Code and Google Antigravity:
+
+```bash
+ln -s "$(pwd)" ~/.claude/skills/quorum
+ln -s "$(pwd)" ~/.gemini/config/skills/quorum
+```
+
+## Usage
+
+### 1. Run Round 1 (Blind Parallel Deliberation)
+
+```bash
+# Write the audited question
+cat << 'EOF' > /tmp/question.txt
+What are the trade-offs between rank-1 weight updates and null-space constrained multi-layer updates under 4-bit quantization?
+Is there an implicit assumption in this framing that should be challenged?
+EOF
+
+# Run default contributor lineup (creates history/<run-id>/)
+./quorum.sh /tmp/question.txt
+
+# Or select specific models and an explicit output directory
+./quorum.sh --models gemini,mistral,glm /tmp/question.txt /tmp/quorum-run
+
+# Re-run into an existing output directory (requires --force to overwrite)
+./quorum.sh --force --models gemini,mistral,glm /tmp/question.txt /tmp/quorum-run
+
+# Or use the 'panel' profile to auto-generate the clerical concordance scaffold
+./quorum.sh --profile panel /tmp/question.txt
+```
+
+Each run directory contains:
+- `question.txt`: Exact prompt sent to all contributors
+- `question-audit.md`: Pre-launch audit checklist
+- `run.json`: Reproducible execution manifest (models, commands, exit codes, wall-clock latency)
+- `raw/<label>.txt`: Unmodified model outputs
+- `statuses/<label>.status`: Per-model exit status and elapsed time
+- `outcome.md`: Template for post-hoc human evaluation
+
+### 2. Generate Concordance & Synthesis Scaffolds
+
+```bash
+python3 quorum.py judge history/<run-id>
+```
+
+Produces `concordance.json` (verifying byte counts, citations, and exit codes without inventing claims) and `synthesis.md` structured into the 4 synthesis layers:
+1. **Convergences** (~20s read). Each one states how many contributors agreed at blind round 1 and the equivalent number of independent votes (`n_eff = k / (1 + (k−1)·φ̄)`, with φ̄ = 0.4 until measured for the lineup), the cheapest test that could refute it, and whether it was verified or is only shared opinion. Unanimity is treated as a possible shared blind spot, not as certainty.
+2. **Key Divergences** (who claims what, why they split, what is at stake)
+3. **Draft Synthesis** (marked *draft, audit me*, with explicit epistemic confidence markers)
+4. **Verbatim** (clickable/auditable citations to `raw/<label>.txt`)
+
+### 3. Optional Round 2: Adversarial Debate (`cross-exam` or `mesh`)
+
+After Round 1, compose per-model follow-up prompts (`<label>.prompt.txt`) in a round-2 directory and run:
+
+```bash
+./quorum-round.sh history/<run-id>/round2-crossexam
+# Equivalent direct Python invocation:
+python3 quorum.py round history/<run-id>/round2-crossexam
+```
+
+Two topologies are supported by prompt construction:
+- **`cross-exam` (mediated, default)**: Each contributor receives only the anonymized counter-claim challenging its specific position, forcing independent re-derivation without framing absorption.
+- **`mesh` (peer-addressable)**: Contributors receive full named peer responses. Maximizes coalition discovery and fine-grained forks, at the cost of higher framing contagion.
+
+Set `QUORUM_BACKEND=coms-net` to route Round 2 through persistent `pi` nodes managed by `quorum-coms-net.sh` and `quorum-coms-net-up.sh` (retaining round-to-round reasoning state).
+
+### 4. Record Empirical Outcome (`eval`)
+
+Once a decision has been tested against reality, fill out `history/<run-id>/outcome.md` (`Status: accepted | partial | rejected | later-wrong`, `Assessed: YYYY-MM-DD`, `Key Contributor`, and section notes) and append it to the calibration ledger:
+
+```bash
+python3 quorum.py eval history/<run-id>
+```
+
+## Configuration & Environment Variables
+
+| Variable | Description |
+| :--- | :--- |
+| `QUORUM_MODELS_PATH` | Override path to `models.yaml` |
+| `QUORUM_LEDGER_PATH` | Override destination path for `calibration/ledger.jsonl` |
+| `QUORUM_MODEL_CMD_<label>` | Override command template for contributor `<label>` in `quorum.py` |
+| `QUORUM_TEST_CMD_<label>` | Hermetic test command override for contributor `<label>` in `quorum.py` |
+| `QUORUM_BACKEND` | Round-2 backend: `cli` (default stateless via `quorum.py round`) or `coms-net` (persistent nodes) |
+| `QUORUM_CONTRIB_<label>` | Override `provider/model` mapping for `<label>` in `quorum-coms-net.sh` (hyphens normalized to `_`) |
+| `QUORUM_SENDER_MODEL` | Ephemeral router model for `quorum-coms-net.sh` (default: `deepseek/deepseek-flash`) |
+| `QUORUM_AWAIT_MS` | Reply timeout in milliseconds for `quorum-coms-net.sh` (default: `220000`) |
+
+## Testing
+
+The test suite is hermetic: it uses temporary directories and `QUORUM_TEST_CMD_<label>` overrides, never invoking external APIs or mutating `history/` or `calibration/`.
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+[MIT](LICENSE)

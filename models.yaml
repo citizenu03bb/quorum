@@ -1,0 +1,153 @@
+models:
+  gemini:
+    provider: google
+    model: gemini-4-argon
+    command_template: ["pi", "--print", "--provider", "google", "--model", "gemini-4-argon", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    fallback_model: gemini-3.8-flash
+    fallback_command_template: ["pi", "--print", "--provider", "google", "--model", "gemini-3.8-flash", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  gemini-4-argon:
+    provider: google
+    model: gemini-4-argon
+    command_template: ["pi", "--print", "--provider", "google", "--model", "gemini-4-argon", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  gemini-3.8-flash:
+    provider: google
+    model: gemini-3.8-flash
+    command_template: ["pi", "--print", "--provider", "google", "--model", "gemini-3.8-flash", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  codex:
+    provider: openai-codex
+    model: gpt-6.1-sol
+    command_template: ["codex", "exec", "-m", "gpt-6.1-sol", "-s", "read-only", "--skip-git-repo-check", "{prompt}"]
+    cost_tier: high
+    tool_policy: repo_tools
+
+  openai:
+    provider: openai-codex
+    model: gpt-6.1-sol
+    command_template: ["codex", "exec", "-m", "gpt-6.1-sol", "-s", "read-only", "--skip-git-repo-check", "{prompt}"]
+    cost_tier: high
+    tool_policy: repo_tools
+
+  gpt-6.1-sol:
+    provider: openai-codex
+    model: gpt-6.1-sol
+    command_template: ["codex", "exec", "-m", "gpt-6.1-sol", "-s", "read-only", "--skip-git-repo-check", "{prompt}"]
+    cost_tier: high
+    tool_policy: repo_tools
+
+  gpt-6-sol:
+    provider: openai-codex
+    model: gpt-6-sol
+    command_template: ["codex", "exec", "-m", "gpt-6-sol", "-s", "read-only", "--skip-git-repo-check", "{prompt}"]
+    cost_tier: high
+    tool_policy: repo_tools
+
+  gpt-5.5:
+    provider: openai-codex
+    model: gpt-5.5
+    command_template: ["codex", "exec", "-m", "gpt-5.5", "-s", "read-only", "--skip-git-repo-check", "{prompt}"]
+    cost_tier: high
+    tool_policy: repo_tools
+
+  deepseek:
+    provider: deepseek
+    model: deepseek-flash
+    command_template: ["pi", "--print", "--provider", "deepseek", "--model", "deepseek-flash", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: low
+    tool_policy: repo_tools
+
+  mistral:
+    provider: mistral
+    model: mistral-large-4
+    command_template: ["pi", "--print", "--provider", "mistral", "--model", "mistral-large-4", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  mistral-large-4:
+    provider: mistral
+    model: mistral-large-4
+    command_template: ["pi", "--print", "--provider", "mistral", "--model", "mistral-large-4", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  mistral-large-latest:
+    provider: mistral
+    model: mistral-large-latest
+    command_template: ["pi", "--print", "--provider", "mistral", "--model", "mistral-large-latest", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  zai-glm-latest:
+    provider: mistral
+    model: zai-glm-latest
+    command_template: ["pi", "--print", "--provider", "mistral", "--model", "zai-glm-latest", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  zai-glm:
+    provider: mistral
+    model: zai-glm-latest
+    command_template: ["pi", "--print", "--provider", "mistral", "--model", "zai-glm-latest", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  glm:
+    provider: mistral
+    model: zai-glm-latest
+    command_template: ["pi", "--print", "--provider", "mistral", "--model", "zai-glm-latest", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  opus:
+    provider: anthropic
+    model: opus
+    command_template: ["claude", "--print", "--model", "opus", "--safe-mode", "--tools", "Read,Grep,Glob,Bash", "--allowedTools", "Read", "Grep", "Glob", "Bash(git status:*)", "Bash(git log:*)", "Bash(git diff:*)", "Bash(git show:*)", "Bash(git blame:*)", "Bash(git rev-parse:*)", "Bash(git ls-files:*)", "Bash(git ls-tree:*)", "Bash(git branch --show-current:*)", "--permission-prompts", "none", "--disable-slash-commands", "--no-session-persistence", "{prompt}"]
+    cost_tier: high
+    tool_policy: repo_tools
+
+  kimi:
+    provider: openrouter
+    model: moonshotai/kimi-k3.1-pro
+    command_template: ["pi", "--print", "--provider", "openrouter", "--model", "moonshotai/kimi-k3.1-pro", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  kimi-k3:
+    provider: openrouter
+    model: moonshotai/kimi-k3
+    command_template: ["pi", "--print", "--provider", "openrouter", "--model", "moonshotai/kimi-k3", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  qwen:
+    provider: openrouter
+    model: qwen/qwen3.8-max-prime
+    command_template: ["pi", "--print", "--provider", "openrouter", "--model", "qwen/qwen3.8-max-prime", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  grok:
+    provider: openrouter
+    model: x-ai/grok-4.7
+    command_template: ["pi", "--print", "--provider", "openrouter", "--model", "x-ai/grok-4.7", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+  minimax:
+    provider: openrouter
+    model: minimax/minimax-m3
+    command_template: ["pi", "--print", "--provider", "openrouter", "--model", "minimax/minimax-m3", "--tools", "read,grep,find,ls,git", "--no-mcp", "--no-extensions", "--extension", "{quorum_root}/git-readonly.ts", "--no-skills", "--no-context-files", "{prompt}"]
+    cost_tier: medium
+    tool_policy: repo_tools
+
+defaults:
+  contributors: [gemini, codex, mistral, opus, deepseek, glm, kimi, qwen, grok, minimax]
+
