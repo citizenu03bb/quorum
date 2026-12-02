@@ -204,6 +204,8 @@ class QuorumTestCase(unittest.TestCase):
             "CANARY_API_KEY": "CANARY-ENV",
             "EXTRA_ALLOWED": "yes",
             "QUORUM_SANDBOX_ENV_PASS": "EXTRA_ALLOWED",
+            "HTTPS_PROXY": "http://user:CANARY@proxy:3128",
+            "http_proxy": "http://proxy:3128",
         }
         with mock.patch.dict(os.environ, env, clear=True):
             child = quorum.contributor_env()
@@ -213,8 +215,12 @@ class QuorumTestCase(unittest.TestCase):
         self.assertEqual(child["GIT_OPTIONAL_LOCKS"], "0")
         self.assertNotIn("SSH_AUTH_SOCK", child)
         self.assertNotIn("CANARY_API_KEY", child)
+        self.assertNotIn("HTTPS_PROXY", child)
+        self.assertEqual(child["http_proxy"], "http://proxy:3128")
 
-    def _run_sandbox_probe(self, runner_argv: list[str], fake_home: Path, cwd: Path, stage: Path) -> dict:
+    def _run_sandbox_probe(
+        self, runner_argv: list[str], fake_home: Path, cwd: Path, stage: Path, extra_env: dict | None = None
+    ) -> dict:
         """Build the real bwrap argv for runner_argv, then swap the command for a probe."""
         import subprocess
         import sys
@@ -249,14 +255,22 @@ print(json.dumps({
     "codex_history": readable(H / ".codex/history.jsonl"),
     "codex_scratch_writable": writable(H / ".codex/scratch.txt"),
     "codex_config": (H / ".codex/config.toml").read_text() if (H / ".codex/config.toml").is_file() else None,
+    "gh_hosts": readable(H / ".config/gh/hosts.yml"),
+    "config_plain": readable(H / ".config/plain.txt"),
+    "run_entries": sorted(os.listdir("/run")) if os.path.isdir("/run") else [],
+    "var_tmp_entries": os.listdir("/var/tmp") if os.path.isdir("/var/tmp") else [],
+    "extra": {p: readable(p) for p in os.environ.get("QUORUM_PROBE_PATHS", "").split(os.pathsep) if p},
+    "git_log": __import__("subprocess").run(["git", "log", "-1", "--format=%s"], capture_output=True, text=True).stdout.strip(),
 }))
 """
         env = {
             "HOME": str(fake_home),
             "XDG_RUNTIME_DIR": str(fake_home.parent.parent / "run"),
             "CANARY_TOKEN": "CANARY-ENV",
-            "QUORUM_SANDBOX_ENV_PASS": "QUORUM_PROBE_RUNTIME",
+            "QUORUM_SANDBOX_ENV_PASS": "QUORUM_PROBE_RUNTIME,QUORUM_PROBE_PATHS",
             "QUORUM_PROBE_RUNTIME": str(fake_home.parent.parent / "run"),
+            "QUORUM_PROBE_PATHS": "",
+            **(extra_env or {}),
         }
         with mock.patch.dict(os.environ, env, clear=False):
             os.environ.pop("QUORUM_DISABLE_BWRAP", None)
@@ -286,6 +300,8 @@ print(json.dumps({
             ".pi/agent/sessions/s.jsonl": "CANARY",
             ".codex/auth.json": "CANARY",
             ".codex/history.jsonl": "CANARY",
+            ".config/gh/hosts.yml": "CANARY",
+            ".config/plain.txt": "CANARY",
             ".codex/config.toml": 'model = "m1"\nservice_tier = "fast"\n\n[mcp_servers.repl]\ncommand = "CANARY"\n',
             "project/tracked.txt": "CANARY",
         }
@@ -309,17 +325,178 @@ print(json.dumps({
         with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
             home = self._make_canary_home(Path(tmp))
             quorum._BWRAP_CHECKED_PATH = None
-            # Repo under $HOME, and the worst case: the repo *is* $HOME.
-            for cwd in (home / "project", home):
-                with self.subTest(cwd=cwd.name):
-                    result = self._run_sandbox_probe(["python3", "-c", "pass"], home, cwd, Path(stage))
-                    for key in ("home_env", "ssh_key", "nanobot", "other_user", "runtime_sock", "env_token"):
-                        self.assertFalse(result[key], key)
-                    self.assertFalse(result["pi_sessions"])
-                    self.assertFalse(result["codex_auth"])
-                    self.assertFalse(result["repo_writable"])
-            self.assertTrue(self._run_sandbox_probe(["python3"], home, home / "project", Path(stage))["repo_file"])
+            result = self._run_sandbox_probe(["python3", "-c", "pass"], home, home / "project", Path(stage))
+            for key in ("home_env", "ssh_key", "nanobot", "other_user", "runtime_sock", "env_token"):
+                self.assertFalse(result[key], key)
+            self.assertFalse(result["pi_sessions"])
+            self.assertFalse(result["codex_auth"])
+            self.assertFalse(result["gh_hosts"])
+            self.assertFalse(result["repo_writable"])
+            self.assertTrue(result["repo_file"])
+            # Host sockets (Docker, snapd, D-Bus) live in /run: only the DNS stub returns.
+            self.assertLessEqual(set(result["run_entries"]), {"systemd"})
+            # Only the mount skeleton leading to the re-bound repo may appear.
+            self.assertLessEqual(set(result["var_tmp_entries"]), {Path(tmp).name})
             self.assertEqual((home / ".env").read_text(encoding="utf-8"), "CANARY")
+
+            # Defense in depth: a reviewed dir that contains secret paths keeps them masked.
+            nested = self._run_sandbox_probe(["python3"], home, home / ".config", Path(stage))
+            self.assertTrue(nested["config_plain"])
+            self.assertFalse(nested["gh_hosts"])
+
+    def test_broad_review_roots_run_in_isolated_cwd(self) -> None:
+        spec = quorum.load_model_registry().models["deepseek"]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home" / "me"
+            (home / "project").mkdir(parents=True)
+            old_cwd = Path.cwd()
+            try:
+                with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                    for cwd, isolated in ((home, True), (home.parent, True), (Path("/"), True), (home / "project", False)):
+                        os.chdir(cwd)
+                        self.assertEqual(quorum.should_isolate_cwd(spec, Path(tmp) / "out"), isolated, str(cwd))
+            finally:
+                os.chdir(old_cwd)
+
+    def test_bwrap_install_root_never_reexposes_home(self) -> None:
+        import shutil
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            launcher = home / "bin" / "claude"
+            launcher.parent.mkdir()
+            launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+            launcher.chmod(0o755)
+            quorum._BWRAP_CHECKED_PATH = None
+            path = f"{launcher.parent}{os.pathsep}{os.environ.get('PATH', '')}"
+            with mock.patch.dict(os.environ, {"PATH": path}):
+                result = self._run_sandbox_probe(["claude"], home, home / "project", Path(stage))
+            self.assertFalse(result["home_env"])
+            self.assertFalse(result["ssh_key"])
+
+    def test_bwrap_stage_dirs_hidden_from_peers(self) -> None:
+        import shutil
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp:
+            home = self._make_canary_home(Path(tmp))
+            # Worst case: the stage parent sits inside the reviewed repo.
+            stage_root = home / "project" / "stages"
+            mine, peer = stage_root / "mine", stage_root / "peer"
+            mine.mkdir(parents=True)
+            peer.mkdir()
+            (peer / "auth.json").write_text("CANARY", encoding="utf-8")
+            quorum._BWRAP_CHECKED_PATH = None
+            result = self._run_sandbox_probe(
+                ["python3"], home, home / "project", mine, {"QUORUM_PROBE_PATHS": str(peer / "auth.json")}
+            )
+            self.assertEqual(result["extra"], {str(peer / "auth.json"): False})
+
+    def test_bwrap_masks_project_secrets(self) -> None:
+        import shutil
+        import subprocess
+
+        if shutil.which("bwrap") is None or shutil.which("git") is None:
+            self.skipTest("bwrap or git not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            proj = home / "proj"
+            files = {
+                ".gitignore": ".env\nnode_modules/\n",
+                "src/app.py": "CANARY tracked",
+                ".env": "CANARY ignored",
+                "node_modules/pkg/index.js": "CANARY ignored dir",
+                "secrets.json": "CANARY untracked secret",
+                "deploy/.env.production": "CANARY untracked env",
+                ".env.example": "CANARY template",
+                "notes.txt": "CANARY untracked plain",
+            }
+            for rel, content in files.items():
+                (proj / rel).parent.mkdir(parents=True, exist_ok=True)
+                (proj / rel).write_text(content, encoding="utf-8")
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-C", str(proj)]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", ".gitignore", "src/app.py", ".env.example"], check=True)
+            subprocess.run([*git, "commit", "-qm", "init"], check=True)
+            subprocess.run([*git, "remote", "add", "origin", "https://user:CANARY-TOKEN@example.com/r.git"], check=True)
+            quorum._BWRAP_CHECKED_PATH = None
+            paths = [str(proj / rel) for rel in files] + [str(proj / ".git" / "config")]
+            result = self._run_sandbox_probe(
+                ["python3"], home, proj, Path(stage), {"QUORUM_PROBE_PATHS": os.pathsep.join(paths)}
+            )
+            seen = {Path(path).relative_to(proj).as_posix(): ok for path, ok in result["extra"].items()}
+            self.assertEqual(
+                seen,
+                {
+                    ".gitignore": False,
+                    "src/app.py": True,
+                    ".env": False,
+                    "node_modules/pkg/index.js": False,
+                    "secrets.json": False,
+                    "deploy/.env.production": False,
+                    ".env.example": True,
+                    "notes.txt": True,
+                    ".git/config": False,
+                },
+            )
+            self.assertEqual(result["git_log"], "init")
+            self.assertIn("CANARY-TOKEN", (proj / ".git" / "config").read_text(encoding="utf-8"))
+
+            # Not a git checkout: secret-looking files are still masked by name.
+            plain = home / "plain"
+            (plain / "sub").mkdir(parents=True)
+            (plain / "sub" / ".env").write_text("CANARY", encoding="utf-8")
+            (plain / "readme.txt").write_text("CANARY", encoding="utf-8")
+            result = self._run_sandbox_probe(
+                ["python3"], home, plain, Path(stage),
+                {"QUORUM_PROBE_PATHS": os.pathsep.join([str(plain / "sub" / ".env"), str(plain / "readme.txt")])},
+            )
+            self.assertEqual(result["extra"], {str(plain / "sub" / ".env"): False, str(plain / "readme.txt"): True})
+
+    def test_bwrap_git_works_in_linked_worktree(self) -> None:
+        import shutil
+        import subprocess
+
+        if shutil.which("bwrap") is None or shutil.which("git") is None:
+            self.skipTest("bwrap or git not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            main_repo = home / "project"
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]
+            subprocess.run([*git, "init", "-q", str(main_repo)], check=True)
+            subprocess.run([*git, "-C", str(main_repo), "add", "tracked.txt"], check=True)
+            subprocess.run([*git, "-C", str(main_repo), "commit", "-qm", "canary commit"], check=True)
+            worktree = home / "wt"
+            subprocess.run([*git, "-C", str(main_repo), "worktree", "add", "-q", "-b", "wt", str(worktree)], check=True)
+            quorum._BWRAP_CHECKED_PATH = None
+            result = self._run_sandbox_probe(["python3"], home, worktree, Path(stage))
+            self.assertEqual(result["git_log"], "canary commit")
+            self.assertFalse(result["home_env"])
+
+    def test_real_runners_start_inside_sandbox(self) -> None:
+        import shutil
+        import subprocess
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        quorum._BWRAP_CHECKED_PATH = None
+        ran = 0
+        for runner in ("pi", "codex", "claude"):
+            if shutil.which(runner) is None:
+                continue
+            with self.subTest(runner=runner), tempfile.TemporaryDirectory() as stage:
+                argv = quorum.build_bwrap_argv([runner, "--version"], quorum.REPO_ROOT / "out", quorum.REPO_ROOT, Path(stage))
+                proc = subprocess.run(
+                    argv, env=quorum.contributor_env(), stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+                ran += 1
+        if ran == 0:
+            self.skipTest("no runner CLI installed")
 
     def test_bwrap_sandbox_stages_only_runner_credentials(self) -> None:
         import shutil
