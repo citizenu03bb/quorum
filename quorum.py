@@ -302,9 +302,9 @@ def should_isolate_cwd(model: ModelDefinition, run_dir: Path) -> bool:
     resolved_run_dir = run_dir.resolve()
     if cwd == resolved_run_dir or resolved_run_dir in cwd.parents:
         return True
-    # Reviewing $HOME (or /, /home) would hand contributors every file the secret
-    # masks do not list: run them in an empty dir instead.
-    return _is_under(Path.home().resolve(), cwd)
+    # Reviewing $HOME, /, /run, /tmp, ... would hand contributors whatever the
+    # sandbox hides: run them in an empty dir instead.
+    return _is_broad_review_root(cwd)
 
 
 # Contributors get an allowlisted environment: the parent's env may carry tokens
@@ -588,38 +588,65 @@ def _stage_root() -> Path:
     """Private parent for all per-contributor stage dirs, masked in every sandbox.
 
     Contributors share one UID, so file modes do not keep one contributor's
-    staged credentials from another; the mask does."""
+    staged credentials from another; the mask does. It lives in the per-user
+    runtime dir (tmpfs, cleared at logout) when there is one, so a staged key
+    left behind by a crash does not persist on disk."""
     global _STAGE_ROOT
     with _BWRAP_LOCK:
         if _STAGE_ROOT is None or not _STAGE_ROOT.is_dir():
-            _STAGE_ROOT = Path(tempfile.mkdtemp(prefix="quorum-stages-")).resolve()
+            runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+            parent = runtime_dir if runtime_dir and os.access(runtime_dir, os.W_OK) else None
+            _STAGE_ROOT = Path(tempfile.mkdtemp(prefix="quorum-stages-", dir=parent)).resolve()
             atexit.register(shutil.rmtree, _STAGE_ROOT, True)
         return _STAGE_ROOT
 
 
-def _git_common_dir(cwd: Path) -> Path | None:
-    """Shared .git of a linked worktree, which lives outside the worktree itself."""
-    try:
-        completed = subprocess.run(
-            ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            env=contributor_env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0 or not completed.stdout.strip():
-        return None
-    common = Path(completed.stdout.strip()).resolve()
-    return common if common.is_dir() else None
+# Hidden wholesale in every sandbox, besides /tmp and the home dirs: host service
+# sockets (Docker, snapd, D-Bus, systemd) live in /run, and a contributor with a
+# shell could drive them.
+_SYSTEM_HIDDEN_ROOTS = ("/media", "/mnt", "/run", "/var/tmp", "/var/snap", "/srv")
 
 
-# Secret-looking files inside a reviewed project. Tracked files are already in
-# git objects (readable via `git show`), so only untracked ones are masked here;
-# git-ignored entries are masked wholesale.
+def _hidden_roots() -> list[Path]:
+    home = Path.home().resolve()
+    roots = [home.parent if home.parent != Path("/") else home]
+    roots += [Path(path) for path in _SYSTEM_HIDDEN_ROOTS]
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        roots.append(Path(runtime_dir))
+    return [hidden.resolve() for hidden in roots if hidden.is_dir()]
+
+
+def _is_broad_review_root(path: Path) -> bool:
+    """True when mounting path would undo a hidden root: /, $HOME, /home, /run,
+    /tmp, ... or any ancestor of one. Contributors then get an empty cwd."""
+    path = path.resolve()
+    if path == Path("/"):
+        return True
+    guarded = [*_hidden_roots(), Path("/tmp").resolve(), Path.home().resolve()]
+    return any(_is_under(hidden, path) for hidden in guarded)
+
+
+def _git_dirs(cwd: Path) -> tuple[Path, Path] | None:
+    """(git dir, common dir) of the checkout containing cwd, or None outside git.
+
+    In a linked worktree both live outside the worktree itself."""
+    lines = _git_lines(cwd, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", sep="\n")
+    if lines is None or len(lines) < 2:
+        return None
+    git_dir, common_dir = Path(lines[0]).resolve(), Path(lines[1]).resolve()
+    if not git_dir.is_dir() or not common_dir.is_dir():
+        return None
+    return git_dir, common_dir
+
+
+def _inside_git_marker(cwd: Path) -> bool:
+    return any((ancestor / ".git").exists() for ancestor in (cwd, *cwd.parents))
+
+
+# Secret-looking files inside a reviewed project, masked whether tracked or not
+# (a committed .env template filled in locally holds live keys), plus every
+# git-ignored entry.
 _PROJECT_SECRET_NAMES = frozenset(
     {
         ".env",
@@ -640,8 +667,8 @@ _PROJECT_SECRET_NAMES = frozenset(
 )
 _PROJECT_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".tfstate")
 _ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
-_PROJECT_WALK_SKIP = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"})
-_PROJECT_WALK_LIMIT = 20000
+_PROJECT_WALK_SKIP = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
+_PROJECT_WALK_LIMIT = 200_000
 
 
 def _is_secret_name(name: str) -> bool:
@@ -650,7 +677,7 @@ def _is_secret_name(name: str) -> bool:
     return name.startswith(".env.") and not name.endswith(_ENV_TEMPLATE_SUFFIXES)
 
 
-def _git_lines(cwd: Path, *args: str) -> list[str] | None:
+def _git_lines(cwd: Path, *args: str, sep: str = "\0") -> list[str] | None:
     try:
         completed = subprocess.run(
             ["git", "-C", str(cwd), *args],
@@ -665,50 +692,92 @@ def _git_lines(cwd: Path, *args: str) -> list[str] | None:
         return None
     if completed.returncode != 0:
         return None
-    return [entry for entry in completed.stdout.split("\0") if entry]
+    return [entry for entry in completed.stdout.split(sep) if entry]
 
 
-def _project_secret_paths(project: Path) -> list[Path]:
-    """Paths inside a reviewed project to mask: git-ignored entries and untracked
-    secret-looking files (a project's .env, keys, credential dumps)."""
-    ignored = _git_lines(project, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
-    if ignored is not None:
-        untracked = _git_lines(project, "ls-files", "-z", "--others", "--exclude-standard") or []
-        secret = [rel for rel in untracked if _is_secret_name(Path(rel).name)]
-        return [project / rel.rstrip("/") for rel in [*ignored, *secret]]
-    # Not a git checkout: walk it (bounded) and mask by name.
-    found: list[Path] = []
+def _project_secret_paths(project: Path, in_git: bool) -> list[Path]:
+    """Paths inside a reviewed project to mask: git-ignored entries, then a
+    name-based walk of the rest (tracked and untracked files, nested repos and
+    submodules). Fails closed when it cannot enumerate the project."""
+    masks: list[Path] = []
+    ignored_dirs: set[Path] = set()
+    if in_git:
+        ignored = _git_lines(project, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+        if ignored is None:
+            raise RuntimeError(f"cannot list git-ignored files in {project}; refusing to expose it to contributors")
+        for rel in ignored:
+            path = project / rel.rstrip("/")
+            masks.append(path)
+            if rel.endswith("/"):
+                ignored_dirs.add(path)
     seen = 0
     for dirpath, dirnames, filenames in os.walk(project):
-        dirnames[:] = [d for d in dirnames if d not in _PROJECT_WALK_SKIP]
-        for name in filenames:
-            seen += 1
-            if _is_secret_name(name):
-                found.append(Path(dirpath) / name)
+        base = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if d not in _PROJECT_WALK_SKIP and base / d not in ignored_dirs]
+        seen += len(filenames)
         if seen > _PROJECT_WALK_LIMIT:
-            break
-    return found
+            raise RuntimeError(
+                f"{project} holds more than {_PROJECT_WALK_LIMIT} files; refusing to expose it unscanned "
+                "(run quorum from the project directory)"
+            )
+        masks.extend(base / name for name in filenames if _is_secret_name(name))
+    return masks
 
 
 _URL_CREDENTIALS = re.compile(r"(://)[^/\s@]+@")
+_GIT_SECRET_KEY = re.compile(r"^\s*(extraheader|password|token)\s*=", re.IGNORECASE)
 
 
-def _sanitized_git_config(common_dir: Path | None, stage_dir: Path | None) -> list[str]:
-    """Bind a copy of .git/config with user:token@ stripped from remote URLs."""
-    if common_dir is None or stage_dir is None:
+def _sanitized_git_configs(git_dirs: tuple[Path, Path] | None, stage_dir: Path | None) -> list[str]:
+    """Bind scrubbed copies over every git config contributors can see: URL
+    userinfo stripped, http.extraHeader/password/token lines dropped. Covers the
+    worktree config and submodule configs; unreadable configs are blanked."""
+    if git_dirs is None or stage_dir is None:
         return []
-    config = common_dir / "config"
+    git_dir, common_dir = git_dirs
+    candidates = [git_dir / "config", git_dir / "config.worktree", common_dir / "config", common_dir / "config.worktree"]
+    modules = common_dir / "modules"
+    if modules.is_dir():
+        candidates += sorted(modules.glob("**/config"))
+    binds: list[str] = []
+    for idx, path in enumerate(dict.fromkeys(candidates)):
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_bytes().decode("latin-1")
+        except OSError:
+            binds.extend(["--ro-bind", "/dev/null", str(path)])
+            continue
+        lines = _URL_CREDENTIALS.sub(r"\1", text).split("\n")
+        clean = "\n".join(line for line in lines if not _GIT_SECRET_KEY.match(line))
+        copy = stage_dir / f".quorum-gitconfig-{idx}"
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(clean.encode("latin-1"))
+        binds.extend(["--ro-bind", str(copy), str(path)])
+    return binds
+
+
+def _shebang_interpreter(executable: Path) -> Path | None:
+    """Interpreter of a script runner (`#!/usr/bin/env node` -> node on PATH)."""
     try:
-        text = config.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return []
-    if not _URL_CREDENTIALS.search(text):
-        return []
-    clean = stage_dir / ".quorum-gitconfig"
-    fd = os.open(clean, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(_URL_CREDENTIALS.sub(r"\1", text))
-    return ["--ro-bind", str(clean), str(config)]
+        with executable.open("rb") as handle:
+            first = handle.readline(256)
+    except OSError:
+        return None
+    if not first.startswith(b"#!"):
+        return None
+    parts = first[2:].decode("utf-8", "replace").split()
+    if not parts:
+        return None
+    program = parts[0]
+    if Path(program).name == "env":
+        names = [part for part in parts[1:] if not part.startswith("-")]
+        if not names:
+            return None
+        found = shutil.which(names[0])
+        return Path(found).absolute() if found else None
+    return Path(program)
 
 
 def build_bwrap_argv(
@@ -718,18 +787,17 @@ def build_bwrap_argv(
 
     Layout, in mount order (later mounts win):
       1. read-only /, fresh /dev, /proc and /tmp;
-      2. hide every home dir, extra mounts, /run (Docker, snapd, D-Bus, systemd
-         sockets: a contributor with a shell could drive them), /var/tmp,
-         /var/snap, /srv and the user's runtime dir; bring back the DNS stub;
-      3. re-expose read-only the reviewed repo (cwd), its shared .git when it is
-         a linked worktree, and the quorum root;
-      4. mask secret paths, agent state, run_dir/history/calibration again in
-         case step 3 re-exposed them, plus the project's own git-ignored entries
-         and untracked secret files (.env, keys, ...); scrub tokens from
-         remote URLs in .git/config;
+      2. hide every home dir, /run, /var/tmp, /var/snap, /srv, /media, /mnt and
+         the user's runtime dir; bring back the DNS stub;
+      3. re-expose read-only the reviewed project (cwd) and its git dirs when it
+         is a linked worktree, plus quorum's git-readonly.ts pi extension;
+      4. mask home secret paths, agent state, run_dir/history/calibration, the
+         stage root, the project's git-ignored entries and secret-named files;
+         bind scrubbed copies over its git configs;
       5. mount the runner's staged agent dir (read-write, discarded after the run)
          plus its own credential file;
-      6. re-expose read-only the runner's install dir so the CLI can start.
+      6. re-expose read-only the runner's install dir and script interpreter,
+         never a dir that covers anything exposed or masked above.
     The network stays shared: contributors must reach their provider API. That
     also leaves abstract Unix sockets (e.g. X11's @/tmp/.X11-unix/X0) reachable.
     """
@@ -741,7 +809,6 @@ def build_bwrap_argv(
     resolved_repo = REPO_ROOT.resolve()
     resolved_run_dir = run_dir.resolve()
     tmp_root = Path("/tmp").resolve()
-    root = Path("/")
     home = Path.home().resolve()
     runner_name = Path(argv[0]).name if argv else ""
 
@@ -763,12 +830,7 @@ def build_bwrap_argv(
     ]
 
     # 2. Hide homes (all of /home when $HOME lives there), extra mounts, sockets.
-    hidden_roots = [home.parent if home.parent != root else home]
-    hidden_roots += [Path(p) for p in ("/media", "/mnt", "/run", "/var/tmp", "/var/snap", "/srv")]
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime_dir:
-        hidden_roots.append(Path(runtime_dir))
-    hidden_roots = [hidden.resolve() for hidden in hidden_roots if hidden.is_dir()]
+    hidden_roots = _hidden_roots()
     for hidden in hidden_roots:
         bwrap_cmd.extend(["--tmpfs", str(hidden)])
     # /etc/resolv.conf usually points into /run (systemd-resolved stub).
@@ -776,18 +838,23 @@ def build_bwrap_argv(
     if resolv.is_file() and any(_is_under(resolv, hidden) for hidden in hidden_roots):
         bwrap_cmd.extend(["--ro-bind", str(resolv), str(resolv)])
 
-    # 3. Re-expose what contributors are meant to read.
+    # 3. Re-expose what contributors are meant to read. A broad root (/, $HOME,
+    # /run, /tmp, ...) is never mounted: should_isolate_cwd gives an empty cwd.
     exposed: list[Path] = []
-    review_paths = [resolved_cwd]
-    common_dir = _git_common_dir(resolved_cwd)
-    if common_dir is not None:
-        review_paths.append(common_dir)
-    review_paths.append(resolved_repo)
-    for path in review_paths:
-        if path == root or _is_under(home, path) or any(_is_under(path, seen) for seen in exposed):
-            continue
-        bwrap_cmd.extend(["--ro-bind", str(path), str(path)])
-        exposed.append(path)
+    git_dirs = None
+    if not _is_broad_review_root(resolved_cwd):
+        git_dirs = _git_dirs(resolved_cwd)
+        if git_dirs is None and _inside_git_marker(resolved_cwd):
+            raise RuntimeError(f"git cannot inspect {resolved_cwd}; refusing to expose it to contributors")
+        review_paths = [resolved_cwd, *(git_dirs or ())]
+        for path in review_paths:
+            if _is_broad_review_root(path) or any(_is_under(path, seen) for seen in exposed):
+                continue
+            bwrap_cmd.extend(["--ro-bind", str(path), str(path)])
+            exposed.append(path)
+    extension = resolved_repo / "git-readonly.ts"
+    if extension.is_file() and not any(_is_under(extension, seen) for seen in exposed):
+        bwrap_cmd.extend(["--ro-bind", str(extension), str(extension)])
 
     # 4. Masks. Only needed where something visible could still contain them.
     def visible(path: Path) -> bool:
@@ -802,7 +869,7 @@ def build_bwrap_argv(
     if stage_dir is not None:
         mask_candidates.append(stage_dir.resolve().parent)
     if resolved_cwd in exposed:
-        mask_candidates += _project_secret_paths(resolved_cwd)
+        mask_candidates += _project_secret_paths(resolved_cwd, git_dirs is not None)
     seen_masks: set[Path] = set()
     for candidate in mask_candidates:
         if not candidate.exists():
@@ -816,36 +883,45 @@ def build_bwrap_argv(
         else:
             bwrap_cmd.extend(["--ro-bind", "/dev/null", str(masked)])
 
-    bwrap_cmd.extend(_sanitized_git_config(common_dir, stage_dir))
+    if exposed:
+        bwrap_cmd.extend(_sanitized_git_configs(git_dirs, stage_dir))
 
     # 5. Runner's own agent dir: staged copy holding only what this call needs.
     agent_entry = _RUNNER_AGENT_DIRS.get(runner_name)
-    if agent_entry is not None and stage_dir is not None:
-        agent_path = home / agent_entry[0]
-        if agent_path.is_dir():
-            extra_binds = _stage_agent_dir(runner_name, argv, agent_path.resolve(), stage_dir, agent_path)
-            bwrap_cmd.extend(["--bind", str(stage_dir), str(agent_path)])
-            bwrap_cmd.extend(extra_binds)
+    agent_path = home / agent_entry[0] if agent_entry is not None else None
+    if agent_entry is not None and agent_path is not None and stage_dir is not None and agent_path.is_dir():
+        extra_binds = _stage_agent_dir(runner_name, argv, agent_path.resolve(), stage_dir, agent_path)
+        bwrap_cmd.extend(["--bind", str(stage_dir), str(agent_path)])
+        bwrap_cmd.extend(extra_binds)
 
-    # 6. Runner install dir (e.g. ~/.npm-global/.../pi-coding-agent) and its PATH entry.
+    # 6. Runner install dir (e.g. ~/.npm-global/.../pi-coding-agent), its PATH
+    # entry, and its script interpreter (e.g. node under ~/.nvm). An install dir
+    # that would cover anything exposed or masked above is narrowed to the file.
     inner_argv = list(argv)
+    guarded = [*exposed, *seen_masks, home, *(home / rel for rel in _HOME_SECRET_PATHS)]
+    if agent_path is not None:
+        guarded.append(agent_path)
+    programs: list[Path] = []
     which_path = shutil.which(argv[0]) if argv else None
     if which_path is not None:
-        launcher = Path(which_path).absolute()
+        programs.append(Path(which_path).absolute())
+        interpreter = _shebang_interpreter(programs[0].resolve())
+        if interpreter is not None:
+            programs.append(interpreter)
+    for idx, launcher in enumerate(programs):
         executable = launcher.resolve()
         install_root = _runner_install_root(executable, home)
-        protected = [home / rel for rel in _HOME_SECRET_PATHS] + [home]
-        if install_root is not None and any(_is_under(path, install_root) for path in protected):
-            # e.g. ~/bin/claude would make the install root $HOME itself.
+        if install_root is None:
+            continue
+        if any(_is_under(path, install_root) for path in guarded):
             install_root = executable
-        if install_root is not None:
-            bwrap_cmd.extend(["--ro-bind", str(install_root), str(install_root)])
-        launcher_exposed = any(_is_under(launcher, seen) for seen in exposed)
+        bwrap_cmd.extend(["--ro-bind", str(install_root), str(install_root)])
         if launcher != executable and _is_under(launcher, home):
-            if launcher_exposed:
+            if any(_is_under(launcher, seen) for seen in exposed):
                 # The launcher's symlink chain may run through a masked agent dir
                 # (~/.local/bin/codex -> ~/.codex/packages/...): exec the target.
-                inner_argv[0] = str(executable)
+                if idx == 0:
+                    inner_argv[0] = str(executable)
             else:
                 bwrap_cmd.extend(["--symlink", str(executable), str(launcher)])
 

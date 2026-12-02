@@ -219,7 +219,13 @@ class QuorumTestCase(unittest.TestCase):
         self.assertEqual(child["http_proxy"], "http://proxy:3128")
 
     def _run_sandbox_probe(
-        self, runner_argv: list[str], fake_home: Path, cwd: Path, stage: Path, extra_env: dict | None = None
+        self,
+        runner_argv: list[str],
+        fake_home: Path,
+        cwd: Path,
+        stage: Path,
+        extra_env: dict | None = None,
+        hide_var_tmp: bool = False,
     ) -> dict:
         """Build the real bwrap argv for runner_argv, then swap the command for a probe."""
         import subprocess
@@ -272,7 +278,13 @@ print(json.dumps({
             "QUORUM_PROBE_PATHS": "",
             **(extra_env or {}),
         }
-        with mock.patch.dict(os.environ, env, clear=False):
+        # The canary home lives in /var/tmp; unless a test is about /var/tmp, keep
+        # it out of the hidden roots so only the home-hiding and mask layers hide
+        # the canaries (otherwise the tests would pass without them).
+        roots = quorum._SYSTEM_HIDDEN_ROOTS
+        if not hide_var_tmp:
+            roots = tuple(root for root in roots if root != "/var/tmp")
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(quorum, "_SYSTEM_HIDDEN_ROOTS", roots):
             os.environ.pop("QUORUM_DISABLE_BWRAP", None)
             bwrap_argv = quorum.build_bwrap_argv(runner_argv, cwd / "out", cwd, stage)
             child_env = quorum.contributor_env()
@@ -280,7 +292,9 @@ print(json.dumps({
         cmd = bwrap_argv[: sep + 1] + [sys.executable, "-c", probe]
         proc = subprocess.run(cmd, cwd=cwd, env=child_env, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        return json.loads(proc.stdout)
+        result = json.loads(proc.stdout)
+        result["_argv"] = bwrap_argv
+        return result
 
     @staticmethod
     def _canary_base() -> str | None:
@@ -335,8 +349,16 @@ print(json.dumps({
             self.assertTrue(result["repo_file"])
             # Host sockets (Docker, snapd, D-Bus) live in /run: only the DNS stub returns.
             self.assertLessEqual(set(result["run_entries"]), {"systemd"})
-            # Only the mount skeleton leading to the re-bound repo may appear.
-            self.assertLessEqual(set(result["var_tmp_entries"]), {Path(tmp).name})
+            # The extension pi loads is the only file mounted from the quorum root.
+            argv = result["_argv"]
+            repo = str(quorum.REPO_ROOT.resolve())
+            self.assertNotIn(["--ro-bind", repo, repo], [argv[i : i + 3] for i in range(len(argv) - 2)])
+            self.assertIn(str(quorum.REPO_ROOT.resolve() / "git-readonly.ts"), argv)
+            # With the real hidden roots, /var/tmp shows only the mount skeleton
+            # leading to the re-bound project.
+            real = self._run_sandbox_probe(["python3"], home, home / "project", Path(stage), hide_var_tmp=True)
+            self.assertLessEqual(set(real["var_tmp_entries"]), {Path(tmp).name})
+            self.assertFalse(real["home_env"])
             self.assertEqual((home / ".env").read_text(encoding="utf-8"), "CANARY")
 
             # Defense in depth: a reviewed dir that contains secret paths keeps them masked.
@@ -352,7 +374,18 @@ print(json.dumps({
             old_cwd = Path.cwd()
             try:
                 with mock.patch.dict(os.environ, {"HOME": str(home)}):
-                    for cwd, isolated in ((home, True), (home.parent, True), (Path("/"), True), (home / "project", False)):
+                    cases = (
+                        (home, True),
+                        (home.parent, True),
+                        (Path("/"), True),
+                        (Path("/run"), True),
+                        (Path("/tmp"), True),
+                        (Path("/var"), True),
+                        (home / "project", False),
+                    )
+                    for cwd, isolated in cases:
+                        if not cwd.is_dir():
+                            continue
                         os.chdir(cwd)
                         self.assertEqual(quorum.should_isolate_cwd(spec, Path(tmp) / "out"), isolated, str(cwd))
             finally:
@@ -405,7 +438,9 @@ print(json.dumps({
             home = self._make_canary_home(Path(tmp))
             proj = home / "proj"
             files = {
-                ".gitignore": ".env\nnode_modules/\n",
+                ".gitignore": ".env\nnode_modules/\n# CANARY\n",
+                "config/.env": "CANARY tracked template filled in locally",
+                "vendor/sub/secrets.json": "CANARY nested repo secret",
                 "src/app.py": "CANARY tracked",
                 ".env": "CANARY ignored",
                 "node_modules/pkg/index.js": "CANARY ignored dir",
@@ -420,8 +455,11 @@ print(json.dumps({
             git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-C", str(proj)]
             subprocess.run([*git, "init", "-q"], check=True)
             subprocess.run([*git, "add", ".gitignore", "src/app.py", ".env.example"], check=True)
+            subprocess.run([*git, "add", "-f", "config/.env"], check=True)
             subprocess.run([*git, "commit", "-qm", "init"], check=True)
             subprocess.run([*git, "remote", "add", "origin", "https://user:CANARY-TOKEN@example.com/r.git"], check=True)
+            subprocess.run([*git, "config", "http.extraHeader", "Authorization: Bearer CANARY-HEADER"], check=True)
+            subprocess.run(["git", "init", "-q", str(proj / "vendor" / "sub")], check=True)
             quorum._BWRAP_CHECKED_PATH = None
             paths = [str(proj / rel) for rel in files] + [str(proj / ".git" / "config")]
             result = self._run_sandbox_probe(
@@ -431,7 +469,9 @@ print(json.dumps({
             self.assertEqual(
                 seen,
                 {
-                    ".gitignore": False,
+                    ".gitignore": True,
+                    "config/.env": False,
+                    "vendor/sub/secrets.json": False,
                     "src/app.py": True,
                     ".env": False,
                     "node_modules/pkg/index.js": False,
@@ -476,27 +516,136 @@ print(json.dumps({
             self.assertEqual(result["git_log"], "canary commit")
             self.assertFalse(result["home_env"])
 
-    def test_real_runners_start_inside_sandbox(self) -> None:
+    def test_stage_root_lives_in_runtime_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as runtime:
+            saved = quorum._STAGE_ROOT
+            quorum._STAGE_ROOT = None
+            try:
+                with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}):
+                    root = quorum._stage_root()
+                self.assertEqual(root.parent, Path(runtime).resolve())
+                self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+            finally:
+                quorum._STAGE_ROOT = saved
+
+    def test_project_masking_fails_closed(self) -> None:
+        import shutil
+        import subprocess
+
+        if shutil.which("bwrap") is None or shutil.which("git") is None:
+            self.skipTest("bwrap or git not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            quorum._BWRAP_CHECKED_PATH = None
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                # Too many files to scan: refuse instead of exposing a partial scan.
+                with mock.patch.object(quorum, "_PROJECT_WALK_LIMIT", 0):
+                    with self.assertRaisesRegex(RuntimeError, "unscanned"):
+                        quorum.build_bwrap_argv(["python3"], home / "out", home / "project", Path(stage))
+                # A git checkout git cannot read (e.g. dubious ownership): refuse.
+                subprocess.run(["git", "init", "-q", str(home / "project")], check=True)
+                with mock.patch.object(quorum, "_git_lines", return_value=None):
+                    with self.assertRaisesRegex(RuntimeError, "git cannot inspect"):
+                        quorum.build_bwrap_argv(["python3"], home / "out", home / "project", Path(stage))
+
+    def _fake_cli(self, home: Path) -> Path:
+        """~/tools/bin/fakecli, a script run by ~/.nvm/v1/bin/fakenode (both under $HOME)."""
+        interp = home / ".nvm" / "v1" / "bin" / "fakenode"
+        interp.parent.mkdir(parents=True)
+        interp.write_text("#!/bin/sh\necho INTERPRETER_OK\n", encoding="utf-8")
+        interp.chmod(0o755)
+        cli = home / "tools" / "bin" / "fakecli"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("#!/usr/bin/env fakenode\n", encoding="utf-8")
+        cli.chmod(0o755)
+        return cli
+
+    def test_bwrap_exposes_home_installed_interpreter(self) -> None:
         import shutil
         import subprocess
 
         if shutil.which("bwrap") is None:
             self.skipTest("bwrap not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            cli = self._fake_cli(home)
+            path = os.pathsep.join([str(cli.parent), str(home / ".nvm" / "v1" / "bin"), os.environ.get("PATH", "")])
+            quorum._BWRAP_CHECKED_PATH = None
+            with mock.patch.dict(os.environ, {"HOME": str(home), "PATH": path}):
+                argv = quorum.build_bwrap_argv(["fakecli"], home / "out", home / "project", Path(stage))
+                env = quorum.contributor_env()
+            proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.stdout.strip(), "INTERPRETER_OK", proc.stderr)
+
+    def test_bwrap_install_root_never_reexposes_project_masks(self) -> None:
+        import shutil
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            cli = self._fake_cli(home)
+            # The reviewed project sits inside the CLI's install dir (~/tools).
+            proj = home / "tools" / "proj"
+            proj.mkdir()
+            (proj / ".env").write_text("CANARY", encoding="utf-8")
+            (proj / "main.py").write_text("CANARY", encoding="utf-8")
+            (home / "tools" / "notes.txt").write_text("CANARY", encoding="utf-8")
+            path = os.pathsep.join([str(cli.parent), str(home / ".nvm" / "v1" / "bin"), os.environ.get("PATH", "")])
+            quorum._BWRAP_CHECKED_PATH = None
+            paths = [str(proj / ".env"), str(proj / "main.py"), str(home / "tools" / "notes.txt")]
+            result = self._run_sandbox_probe(
+                ["fakecli"], home, proj, Path(stage), {"PATH": path, "QUORUM_PROBE_PATHS": os.pathsep.join(paths)}
+            )
+            self.assertEqual(
+                result["extra"],
+                {str(proj / ".env"): False, str(proj / "main.py"): True, str(home / "tools" / "notes.txt"): False},
+            )
+
+    def test_real_runners_read_staged_auth_inside_sandbox(self) -> None:
+        """Offline auth checks through the unmodified argv of each installed CLI.
+
+        Skips a runner whose check does not already pass on the host."""
+        import shutil
+        import subprocess
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        checks = [
+            (["codex", "login", "status"], "Logged in"),
+            (["claude", "auth", "status"], '"loggedIn": true'),
+            (["pi", "--provider", "deepseek", "--list-models", "deepseek"], "deepseek"),
+        ]
         quorum._BWRAP_CHECKED_PATH = None
         ran = 0
-        for runner in ("pi", "codex", "claude"):
-            if shutil.which(runner) is None:
+        for argv, marker in checks:
+            if shutil.which(argv[0]) is None:
                 continue
-            with self.subTest(runner=runner), tempfile.TemporaryDirectory() as stage:
-                argv = quorum.build_bwrap_argv([runner, "--version"], quorum.REPO_ROOT / "out", quorum.REPO_ROOT, Path(stage))
+            host = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+            if marker not in host.stdout + host.stderr:
+                continue
+            with self.subTest(runner=argv[0]), tempfile.TemporaryDirectory(dir=quorum._stage_root()) as stage:
+                wrapped = quorum.build_bwrap_argv(argv, quorum.REPO_ROOT / "out", quorum.REPO_ROOT, Path(stage))
                 proc = subprocess.run(
-                    argv, env=quorum.contributor_env(), stdin=subprocess.DEVNULL,
+                    wrapped, env=quorum.contributor_env(), stdin=subprocess.DEVNULL,
                     capture_output=True, text=True, timeout=60, check=False,
                 )
-                self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+                self.assertIn(marker, proc.stdout + proc.stderr)
                 ran += 1
+        # pi only gets the launched provider's key: other providers' models vanish.
+        if shutil.which("pi") is not None and ran:
+            host = subprocess.run(["pi", "--list-models", "gemini"], capture_output=True, text=True, timeout=60, check=False)
+            if "google" in host.stdout:
+                with tempfile.TemporaryDirectory(dir=quorum._stage_root()) as stage:
+                    argv = ["pi", "--provider", "deepseek", "--list-models", "gemini"]
+                    wrapped = quorum.build_bwrap_argv(argv, quorum.REPO_ROOT / "out", quorum.REPO_ROOT, Path(stage))
+                    proc = subprocess.run(
+                        wrapped, env=quorum.contributor_env(), stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=60, check=False,
+                    )
+                self.assertNotIn("google", proc.stdout)
         if ran == 0:
-            self.skipTest("no runner CLI installed")
+            self.skipTest("no runner CLI logged in on this host")
 
     def test_bwrap_sandbox_stages_only_runner_credentials(self) -> None:
         import shutil
