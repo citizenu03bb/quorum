@@ -30,7 +30,7 @@ SESSION_ROOT="${QUORUM_COMS_NET_SESSIONS:-$HOME/.pi/coms-net/sessions}"  # per-n
 XSCRIPT="$(dirname "$0")/qcn-transcript.py"
 SENDER_MODEL="${QUORUM_SENDER_MODEL:-deepseek/deepseek-flash}"   # cheap ephemeral router
 AWAIT_MS="${QUORUM_AWAIT_MS:-220000}"
-DEFAULT_NODES=( "deepseek=deepseek/deepseek-flash" "gemini=google/gemini-4-argon" "mistral=mistral/mistral-large-4" "glm=mistral/zai-glm-latest" "kimi=openrouter/moonshotai/kimi-k3.1-pro" "qwen=openrouter/qwen/qwen3.8-max-prime" "grok=openrouter/x-ai/grok-4.7" "minimax=openrouter/minimax/minimax-m3" )
+DEFAULT_NODES=( "deepseek=deepseek/deepseek-flash" "gemini=google/gemini-4-argon" "mistral=mistral/mistral-large-4" "glm=mistral/zai-glm-latest" "kimi=openrouter/moonshotai/kimi-k3.1-pro" "qwen=openrouter/qwen/qwen3.8-max-0902" "grok=openrouter/x-ai/grok-4.7" "minimax=openrouter/minimax/minimax-m3" )
 
 # Canonical contributor → provider/model lineup (mirrors round-1 models.yaml default lineup).
 # Used by `round` to map a <label>.prompt.txt to the node it should run on.
@@ -54,7 +54,7 @@ contributor_spec(){
     zai-glm|zai-glm-latest|glm) echo "mistral/zai-glm-latest" ;;
     kimi)     echo "openrouter/moonshotai/kimi-k3.1-pro" ;;
     kimi-k3)  echo "openrouter/moonshotai/kimi-k3" ;;
-    qwen)     echo "openrouter/qwen/qwen3.8-max-prime" ;;
+    qwen)     echo "openrouter/qwen/qwen3.8-max-0902" ;;
     grok)     echo "openrouter/x-ai/grok-4.7" ;;
     minimax)  echo "openrouter/minimax/minimax-m3" ;;
     *)        echo "" ;;

@@ -56,10 +56,10 @@ Defined in [`models.yaml`](models.yaml) (all wrapped in `bwrap --ro-bind / /` wi
 | `opus` | `anthropic` | `opus` | — | `claude --safe-mode --tools Read,Grep,Glob,Bash --allowedTools "Bash(git ...)"` |
 | `deepseek` | `deepseek` | `deepseek-flash` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
 | `glm` | `mistral` | `zai-glm-latest` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
-| `kimi` | `openrouter` | `moonshotai/kimi-k3.1-pro` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
-| `qwen` | `openrouter` | `qwen/qwen3.8-max-prime` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
-| `grok` | `openrouter` | `x-ai/grok-4.7` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
-| `minimax` | `openrouter` | `minimax/minimax-m3` | — | `pi --tools read,grep,find,ls,git --extension git-readonly.ts` |
+| `kimi` | `openrouter` | `moonshotai/kimi-k3.1-pro` | — | `pi --no-tools` (pay-per-token: no repo access) |
+| `qwen` | `openrouter` | `qwen/qwen3.8-max-0902` | — | `pi --no-tools` (pay-per-token: no repo access) |
+| `grok` | `openrouter` | `x-ai/grok-4.7` | — | `pi --no-tools` (pay-per-token: no repo access) |
+| `minimax` | `openrouter` | `minimax/minimax-m3` | — | `pi --no-tools` (pay-per-token: no repo access) |
 
 Additional model aliases available via `--models`: `openai`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-5.5`, `gemini-4-argon`, `gemini-3.8-flash`, `kimi-k3`, `mistral-large-4`, `mistral-large-latest`, `zai-glm-latest`, `zai-glm`.
 
