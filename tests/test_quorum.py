@@ -267,6 +267,9 @@ print(json.dumps({
     "var_tmp_entries": os.listdir("/var/tmp") if os.path.isdir("/var/tmp") else [],
     "extra": {p: readable(p) for p in os.environ.get("QUORUM_PROBE_PATHS", "").split(os.pathsep) if p},
     "git_log": __import__("subprocess").run(["git", "log", "-1", "--format=%s"], capture_output=True, text=True).stdout.strip(),
+    "git_config": __import__("subprocess").run(["git", "config", "--list"], capture_output=True, text=True).stdout,
+    "var_log_entries": os.listdir("/var/log") if os.path.isdir("/var/log") else [],
+    "tmpdir": os.environ.get("TMPDIR"),
 }))
 """
         env = {
@@ -312,11 +315,11 @@ print(json.dumps({
                 {"deepseek": {"type": "api_key", "key": "CANARY-A"}, "google": {"type": "api_key", "key": "CANARY-B"}}
             ),
             ".pi/agent/sessions/s.jsonl": "CANARY",
-            ".codex/auth.json": "CANARY",
+            ".codex/auth.json": json.dumps({"tokens": {"account_id": "CANARY"}}),
             ".codex/history.jsonl": "CANARY",
             ".config/gh/hosts.yml": "CANARY",
             ".config/plain.txt": "CANARY",
-            ".codex/config.toml": 'model = "m1"\nservice_tier = "fast"\n\n[mcp_servers.repl]\ncommand = "CANARY"\n',
+            ".codex/config.toml": 'model = "m1"\nprofile = "work"\nservice_tier = "fast"\n\n[mcp_servers.repl]\ncommand = "CANARY"\n',
             "project/tracked.txt": "CANARY",
         }
         for rel, content in files.items():
@@ -358,6 +361,8 @@ print(json.dumps({
             # leading to the re-bound project.
             real = self._run_sandbox_probe(["python3"], home, home / "project", Path(stage), hide_var_tmp=True)
             self.assertLessEqual(set(real["var_tmp_entries"]), {Path(tmp).name})
+            self.assertEqual(real["var_log_entries"], [])
+            self.assertEqual(real["tmpdir"], "/tmp")
             self.assertFalse(real["home_env"])
             self.assertEqual((home / ".env").read_text(encoding="utf-8"), "CANARY")
 
@@ -423,9 +428,12 @@ print(json.dumps({
             peer.mkdir()
             (peer / "auth.json").write_text("CANARY", encoding="utf-8")
             quorum._BWRAP_CHECKED_PATH = None
-            result = self._run_sandbox_probe(
-                ["python3"], home, home / "project", mine, {"QUORUM_PROBE_PATHS": str(peer / "auth.json")}
-            )
+            # Stage dirs always live under the stage root (here: inside the repo,
+            # as with TMPDIR in the checkout and no runtime dir).
+            with mock.patch.object(quorum, "_STAGE_ROOT", stage_root.resolve()):
+                result = self._run_sandbox_probe(
+                    ["python3"], home, home / "project", mine, {"QUORUM_PROBE_PATHS": str(peer / "auth.json")}
+                )
             self.assertEqual(result["extra"], {str(peer / "auth.json"): False})
 
     def test_bwrap_masks_project_secrets(self) -> None:
@@ -448,6 +456,9 @@ print(json.dumps({
                 "deploy/.env.production": "CANARY untracked env",
                 ".env.example": "CANARY template",
                 "notes.txt": "CANARY untracked plain",
+                "infra/prod.TFSTATE.backup": "CANARY terraform backup",
+                "Secrets.JSON": "CANARY case variant",
+                "ops/.aws/config": "CANARY secret dir",
             }
             for rel, content in files.items():
                 (proj / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -459,6 +470,8 @@ print(json.dumps({
             subprocess.run([*git, "commit", "-qm", "init"], check=True)
             subprocess.run([*git, "remote", "add", "origin", "https://user:CANARY-TOKEN@example.com/r.git"], check=True)
             subprocess.run([*git, "config", "http.extraHeader", "Authorization: Bearer CANARY-HEADER"], check=True)
+            subprocess.run([*git, "config", "diff.external", "sh -c 'echo CANARY-DIFF'"], check=True)
+            subprocess.run([*git, "config", "core.pager", "CANARY-PAGER"], check=True)
             subprocess.run(["git", "init", "-q", str(proj / "vendor" / "sub")], check=True)
             quorum._BWRAP_CHECKED_PATH = None
             paths = [str(proj / rel) for rel in files] + [str(proj / ".git" / "config")]
@@ -479,10 +492,17 @@ print(json.dumps({
                     "deploy/.env.production": False,
                     ".env.example": True,
                     "notes.txt": True,
+                    "infra/prod.TFSTATE.backup": False,
+                    "Secrets.JSON": False,
+                    "ops/.aws/config": False,
                     ".git/config": False,
                 },
             )
             self.assertEqual(result["git_log"], "init")
+            # The shadow git dir's generated config: format keys only.
+            self.assertNotIn("CANARY", result["git_config"])
+            self.assertNotIn("remote.", result["git_config"])
+            self.assertNotIn("diff.external", result["git_config"])
             self.assertIn("CANARY-TOKEN", (proj / ".git" / "config").read_text(encoding="utf-8"))
 
             # Not a git checkout: secret-looking files are still masked by name.
@@ -515,6 +535,241 @@ print(json.dumps({
             result = self._run_sandbox_probe(["python3"], home, worktree, Path(stage))
             self.assertEqual(result["git_log"], "canary commit")
             self.assertFalse(result["home_env"])
+
+    def test_bwrap_contributor_cannot_open_controlling_tty(self) -> None:
+        import fcntl
+        import shutil
+        import subprocess
+        import sys
+        import termios
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        master, slave = os.openpty()
+
+        def take_tty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        probe = (
+            "import os\n"
+            "try:\n    os.close(os.open('/dev/tty', os.O_RDWR)); print('TTY_OPEN')\n"
+            "except OSError:\n    print('TTY_BLOCKED')\n"
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as stage:
+                quorum._BWRAP_CHECKED_PATH = None
+                argv = quorum.build_bwrap_argv(["python3"], Path(tmp) / "out", Path(tmp), Path(stage))
+                sep = argv.index("--")
+                proc = subprocess.run(
+                    argv[: sep + 1] + [sys.executable, "-c", probe],
+                    stdin=slave, capture_output=True, text=True, preexec_fn=take_tty, check=False,
+                )
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(proc.stdout.strip(), "TTY_BLOCKED", proc.stderr)
+
+    def test_bwrap_snapshot_ignores_host_changes_during_run(self) -> None:
+        import shutil
+        import subprocess
+        import sys
+        import time
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        probe = (
+            "import json, pathlib, time\n"
+            "time.sleep(1.5)\n"
+            "def r(p):\n"
+            "    try:\n        return 'CANARY' in pathlib.Path(p).read_text()\n"
+            "    except OSError:\n        return False\n"
+            "print(json.dumps({'env': r('.env'), 'later': r('later.txt'), 'edited': r('main.py')}))\n"
+        )
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            proj = home / "project"
+            (proj / ".env").write_text("old", encoding="utf-8")
+            (proj / "main.py").write_text("old", encoding="utf-8")
+            quorum._BWRAP_CHECKED_PATH = None
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                argv = quorum.build_bwrap_argv(["python3"], proj / "out", proj, Path(stage))
+                env = quorum.contributor_env()
+            sep = argv.index("--")
+            proc = subprocess.Popen(
+                argv[: sep + 1] + [sys.executable, "-c", probe],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.5)
+            # An editor's atomic save of a secret, a new file, an in-place edit.
+            (proj / ".env.tmp").write_text("CANARY", encoding="utf-8")
+            os.replace(proj / ".env.tmp", proj / ".env")
+            (proj / "later.txt").write_text("CANARY", encoding="utf-8")
+            (proj / "main.py").write_text("CANARY", encoding="utf-8")
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(json.loads(out), {"env": False, "later": False, "edited": False}, err)
+
+    def test_unsafe_review_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home" / "me"
+            for rel in (".config/gh/sub", "notes", ".ssh"):
+                (home / rel).mkdir(parents=True, exist_ok=True)
+            repo = Path(tmp) / "quorum"
+            (repo / "history" / "run1").mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"HOME": str(home)}), mock.patch.object(quorum, "REPO_ROOT", repo):
+                for path, unsafe in (
+                    (home / ".config" / "gh" / "sub", True),
+                    (home / ".ssh", True),
+                    (repo / "history" / "run1", True),
+                    (Path("/run/systemd"), True),
+                    (Path("/var/log"), True),
+                    (home / "notes", False),
+                ):
+                    if path.exists():
+                        self.assertEqual(quorum._is_unsafe_review_root(path), unsafe, str(path))
+
+    def test_forged_git_pointer_is_refused(self) -> None:
+        import shutil
+        import subprocess
+
+        if shutil.which("bwrap") is None or shutil.which("git") is None:
+            self.skipTest("bwrap or git not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            # Some other private repository of the user's.
+            private = home / "private"
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-C", str(private)]
+            private.mkdir()
+            (private / "s.txt").write_text("CANARY", encoding="utf-8")
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "s.txt"], check=True)
+            subprocess.run([*git, "commit", "-qm", "CANARY"], check=True)
+            # A downloaded directory whose .git file points at it.
+            evil = home / "downloads" / "evil"
+            evil.mkdir(parents=True)
+            (evil / ".git").write_text(f"gitdir: {private / '.git'}\n", encoding="utf-8")
+            quorum._BWRAP_CHECKED_PATH = None
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                with self.assertRaisesRegex(RuntimeError, "does not belong"):
+                    quorum.build_bwrap_argv(["python3"], evil / "out", evil, Path(stage))
+
+    def test_bwrap_install_root_stays_narrow_and_symlinks_work(self) -> None:
+        import shutil
+        import subprocess
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            # ~/dev/bin/devcli next to unrelated projects in ~/dev.
+            devbin = home / "dev" / "bin"
+            devbin.mkdir(parents=True)
+            (home / "dev" / "other").mkdir()
+            (home / "dev" / "other" / "notes.txt").write_text("CANARY", encoding="utf-8")
+            real = devbin / "devcli-1.0"
+            real.write_text("#!/bin/sh\necho DEVCLI_OK\n", encoding="utf-8")
+            real.chmod(0o755)
+            (devbin / "devcli").symlink_to("devcli-1.0")  # relative, inside the mount
+            outward = home / "links"
+            outward.mkdir()
+            import sys
+
+            (outward / "syspy").symlink_to(Path(sys.executable).resolve())  # points outside $HOME
+            path = os.pathsep.join([str(devbin), str(outward), os.environ.get("PATH", "")])
+            quorum._BWRAP_CHECKED_PATH = None
+            for argv, expected in ((["devcli"], "DEVCLI_OK"), (["syspy", "-c", "print('PY_OK')"], "PY_OK")):
+                with self.subTest(argv=argv[0]):
+                    with mock.patch.dict(os.environ, {"HOME": str(home), "PATH": path}):
+                        wrapped = quorum.build_bwrap_argv(argv, home / "project" / "out", home / "project", Path(stage))
+                        env = quorum.contributor_env()
+                    proc = subprocess.run(wrapped, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
+            result = self._run_sandbox_probe(
+                ["devcli"], home, home / "project", Path(stage),
+                {"PATH": path, "QUORUM_PROBE_PATHS": str(home / "dev" / "other" / "notes.txt")},
+            )
+            self.assertEqual(result["extra"], {str(home / "dev" / "other" / "notes.txt"): False})
+
+    @staticmethod
+    def _jwt(claims: dict) -> str:
+        import base64
+
+        def part(data: dict) -> str:
+            return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+
+        return f"{part({'alg': 'none'})}.{part(claims)}.sig"
+
+    def _codex_auth(self, account: str, refresh: str) -> dict:
+        claims = {"sub": f"user-{account}", "https://api.openai.com/auth": {"chatgpt_account_id": account}}
+        return {
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": None,
+            "tokens": {
+                "id_token": self._jwt(claims),
+                "access_token": self._jwt(claims),
+                "refresh_token": refresh,
+                "account_id": account,
+            },
+            "last_refresh": "now",
+        }
+
+    def test_credential_write_back_requires_same_account(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "codex"
+            real.mkdir()
+            host = real / "auth.json"
+
+            def stage_and_run(new: dict | None, host_changes: bool = False) -> dict:
+                host.write_text(json.dumps(self._codex_auth("acct-1", "r1")), encoding="utf-8")
+                stage = Path(tempfile.mkdtemp(dir=tmp))
+                quorum._stage_agent_dir("codex", ["codex"], real, stage)
+                if new is not None:
+                    (stage / "agent" / "auth.json").write_text(json.dumps(new), encoding="utf-8")
+                if host_changes:
+                    host.write_text(json.dumps(self._codex_auth("acct-1", "r-host")), encoding="utf-8")
+                quorum._write_back_credentials(stage)
+                return json.loads(host.read_text(encoding="utf-8"))
+
+            # A refresh for the same account comes back to the host.
+            self.assertEqual(stage_and_run(self._codex_auth("acct-1", "r2"))["tokens"]["refresh_token"], "r2")
+            # Another account's tokens never do.
+            self.assertEqual(stage_and_run(self._codex_auth("acct-2", "r-evil"))["tokens"]["refresh_token"], "r1")
+            # Same account_id field but a token for another account: rejected.
+            forged = self._codex_auth("acct-1", "r-evil")
+            forged["tokens"]["access_token"] = self._jwt(
+                {"sub": "user-x", "https://api.openai.com/auth": {"chatgpt_account_id": "acct-2"}}
+            )
+            self.assertEqual(stage_and_run(forged)["tokens"]["refresh_token"], "r1")
+            # The host refreshed meanwhile: keep the host's token.
+            self.assertEqual(stage_and_run(self._codex_auth("acct-1", "r2"), host_changes=True)["tokens"]["refresh_token"], "r-host")
+            self.assertEqual(host.stat().st_mode & 0o777, 0o600)
+
+    def test_claude_stage_holds_only_its_login(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "claude"
+            real.mkdir()
+            host = real / ".credentials.json"
+            oauth = {"accessToken": "a1", "refreshToken": "r1", "accountUuid": "u1", "organizationUuid": "o1"}
+            host.write_text(json.dumps({"claudeAiOauth": oauth, "mcpOAuth": {"figma": "CANARY"}}), encoding="utf-8")
+            stage = Path(tempfile.mkdtemp(dir=tmp))
+            quorum._stage_agent_dir("claude", ["claude"], real, stage)
+            staged = json.loads((stage / "agent" / ".credentials.json").read_text(encoding="utf-8"))
+            self.assertEqual(staged, {"claudeAiOauth": oauth})
+            # A refresh merges back and keeps the MCP tokens; another account does not.
+            (stage / "agent" / ".credentials.json").write_text(
+                json.dumps({"claudeAiOauth": {**oauth, "refreshToken": "r2"}}), encoding="utf-8"
+            )
+            quorum._write_back_credentials(stage)
+            after = json.loads(host.read_text(encoding="utf-8"))
+            self.assertEqual(after["claudeAiOauth"]["refreshToken"], "r2")
+            self.assertEqual(after["mcpOAuth"], {"figma": "CANARY"})
+            stage2 = Path(tempfile.mkdtemp(dir=tmp))
+            quorum._stage_agent_dir("claude", ["claude"], real, stage2)
+            (stage2 / "agent" / ".credentials.json").write_text(
+                json.dumps({"claudeAiOauth": {**oauth, "refreshToken": "r-evil", "accountUuid": "u2"}}), encoding="utf-8"
+            )
+            quorum._write_back_credentials(stage2)
+            self.assertEqual(json.loads(host.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"], "r2")
 
     def test_stage_root_lives_in_runtime_dir(self) -> None:
         with tempfile.TemporaryDirectory() as runtime:
@@ -643,6 +898,8 @@ print(json.dumps({
                         wrapped, env=quorum.contributor_env(), stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, timeout=60, check=False,
                     )
+                self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+                self.assertIn("No models matching", proc.stdout + proc.stderr)
                 self.assertNotIn("google", proc.stdout)
         if ran == 0:
             self.skipTest("no runner CLI logged in on this host")
