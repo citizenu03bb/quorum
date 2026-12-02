@@ -33,13 +33,22 @@ class QuorumTestCase(unittest.TestCase):
         self.assertEqual(registry.models["kimi"].model, "moonshotai/kimi-k3.1-pro")
         self.assertEqual(registry.models["kimi-k3"].model, "moonshotai/kimi-k3")
         self.assertEqual(registry.models["qwen"].provider, "openrouter")
-        self.assertEqual(registry.models["qwen"].model, "qwen/qwen3.8-max-prime")
+        self.assertEqual(registry.models["qwen"].model, "qwen/qwen3.8-max-0902")
         self.assertEqual(registry.models["grok"].provider, "openrouter")
         self.assertEqual(registry.models["grok"].model, "x-ai/grok-4.7")
         self.assertEqual(registry.models["minimax"].provider, "openrouter")
         self.assertEqual(registry.models["minimax"].model, "minimax/minimax-m3")
 
         for label, spec in registry.models.items():
+            if spec.provider == "openrouter":
+                # Pay-per-token: an agentic file-reading loop resends the growing
+                # context every step (~$5 for one Qwen run on 2026-12-02).
+                self.assertEqual(spec.tool_policy, "no_tools", f"{label} should have no_tools")
+                self.assertIn("--no-tools", spec.command_template)
+                self.assertNotIn("--tools", spec.command_template)
+                self.assertIn("--no-mcp", spec.command_template)
+                self.assertIn("--no-extensions", spec.command_template)
+                continue
             self.assertEqual(spec.tool_policy, "repo_tools", f"{label} should have repo_tools")
             if spec.command_template[0] == "pi":
                 self.assertIn("--tools", spec.command_template)
@@ -1208,7 +1217,7 @@ defaults:
                 "mistral/mistral-large-4",
                 "mistral/zai-glm-latest",
                 "openrouter/moonshotai/kimi-k3.1-pro",
-                "openrouter/qwen/qwen3.8-max-prime",
+                "openrouter/qwen/qwen3.8-max-0902",
                 "openrouter/x-ai/grok-4.7",
                 "openrouter/minimax/minimax-m3",
                 "custom/chonk",
