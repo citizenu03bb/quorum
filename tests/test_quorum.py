@@ -146,11 +146,10 @@ class QuorumTestCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("VALIDATOR_OK", proc.stdout)
 
-    def test_ensure_bwrap_auto_installs_when_missing_and_fails_closed(self) -> None:
-        # 1. Auto-install succeeds when bwrap is initially missing
+    def test_ensure_bwrap_fails_closed_and_auto_install_is_opt_in(self) -> None:
         bwrap_installed = False
 
-        def fake_which_install_ok(cmd: str) -> str | None:
+        def fake_which(cmd: str) -> str | None:
             if cmd == "bwrap":
                 return "/usr/bin/bwrap" if bwrap_installed else None
             if cmd == "agent-sudo":
@@ -159,7 +158,7 @@ class QuorumTestCase(unittest.TestCase):
                 return "/usr/bin/apt-get"
             return None
 
-        def fake_run_install_ok(argv: list[str], **_kwargs: object) -> object:
+        def fake_run(argv: list[str], **_kwargs: object) -> object:
             nonlocal bwrap_installed
             if "bubblewrap" in argv:
                 bwrap_installed = True
@@ -167,34 +166,187 @@ class QuorumTestCase(unittest.TestCase):
             res.returncode = 0
             return res
 
+        # 1. Default: missing bwrap fails closed without trying to escalate.
         quorum._BWRAP_CHECKED_PATH = None
         with (
             mock.patch.dict(os.environ, {}, clear=False),
-            mock.patch("quorum.shutil.which", side_effect=fake_which_install_ok),
-            mock.patch("quorum.subprocess.run", side_effect=fake_run_install_ok) as run_mock,
+            mock.patch("quorum.shutil.which", side_effect=fake_which),
+            mock.patch("quorum.subprocess.run", side_effect=fake_run) as run_mock,
         ):
             os.environ.pop("QUORUM_DISABLE_BWRAP", None)
-            path = quorum.ensure_bwrap()
-            self.assertEqual(path, "/usr/bin/bwrap")
-            self.assertTrue(run_mock.called)
-            called_argv = run_mock.call_args[0][0]
-            self.assertIn("bubblewrap", called_argv)
-
-        # 2. Fail-closed (RuntimeError) when bwrap is missing and auto-install fails
-        quorum._BWRAP_CHECKED_PATH = None
-        with (
-            mock.patch.dict(os.environ, {}, clear=False),
-            mock.patch("quorum.shutil.which", return_value=None),
-        ):
-            os.environ.pop("QUORUM_DISABLE_BWRAP", None)
+            os.environ.pop("QUORUM_AUTO_INSTALL_BWRAP", None)
             with self.assertRaisesRegex(RuntimeError, "bubblewrap"):
                 quorum.ensure_bwrap()
+            run_mock.assert_not_called()
 
-        # 3. Explicit bypass via QUORUM_DISABLE_BWRAP=1 returns None without error
+        # 2. Opt-in auto-install via QUORUM_AUTO_INSTALL_BWRAP=1.
+        quorum._BWRAP_CHECKED_PATH = None
+        with (
+            mock.patch.dict(os.environ, {"QUORUM_AUTO_INSTALL_BWRAP": "1"}, clear=False),
+            mock.patch("quorum.shutil.which", side_effect=fake_which),
+            mock.patch("quorum.subprocess.run", side_effect=fake_run) as run_mock,
+        ):
+            os.environ.pop("QUORUM_DISABLE_BWRAP", None)
+            self.assertEqual(quorum.ensure_bwrap(), "/usr/bin/bwrap")
+            self.assertIn("bubblewrap", run_mock.call_args[0][0])
+
+        # 3. Explicit bypass via QUORUM_DISABLE_BWRAP=1 returns None without error.
         quorum._BWRAP_CHECKED_PATH = None
         with mock.patch.dict(os.environ, {"QUORUM_DISABLE_BWRAP": "1"}, clear=False):
             self.assertIsNone(quorum.ensure_bwrap())
         quorum._BWRAP_CHECKED_PATH = None
+
+    def test_contributor_env_drops_secrets(self) -> None:
+        env = {
+            "PATH": "/usr/bin",
+            "LC_ALL": "C",
+            "SSH_AUTH_SOCK": "/run/user/1/ssh",
+            "CANARY_API_KEY": "CANARY-ENV",
+            "EXTRA_ALLOWED": "yes",
+            "QUORUM_SANDBOX_ENV_PASS": "EXTRA_ALLOWED",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            child = quorum.contributor_env()
+        self.assertEqual(child["PATH"], "/usr/bin")
+        self.assertEqual(child["LC_ALL"], "C")
+        self.assertEqual(child["EXTRA_ALLOWED"], "yes")
+        self.assertEqual(child["GIT_OPTIONAL_LOCKS"], "0")
+        self.assertNotIn("SSH_AUTH_SOCK", child)
+        self.assertNotIn("CANARY_API_KEY", child)
+
+    def _run_sandbox_probe(self, runner_argv: list[str], fake_home: Path, cwd: Path, stage: Path) -> dict:
+        """Build the real bwrap argv for runner_argv, then swap the command for a probe."""
+        import subprocess
+        import sys
+
+        probe = r"""
+import json, os, pathlib
+H = pathlib.Path(os.environ["HOME"])
+def readable(p):
+    try:
+        return "CANARY" in pathlib.Path(p).read_text()
+    except OSError:
+        return False
+def writable(p):
+    try:
+        pathlib.Path(p).write_text("x")
+        return True
+    except OSError:
+        return False
+pi_auth = H / ".pi/agent/auth.json"
+print(json.dumps({
+    "home_env": readable(H / ".env"),
+    "ssh_key": readable(H / ".ssh/id_canary"),
+    "nanobot": readable(H / ".nanobot/config.json"),
+    "other_user": readable(H.parent / "other/.env"),
+    "runtime_sock": readable(os.environ["QUORUM_PROBE_RUNTIME"] + "/keyring"),
+    "env_token": "CANARY" in json.dumps(dict(os.environ)),
+    "repo_file": readable("tracked.txt"),
+    "repo_writable": writable("attempt_write.txt"),
+    "pi_auth_providers": sorted(json.loads(pi_auth.read_text())) if pi_auth.is_file() else None,
+    "pi_sessions": readable(H / ".pi/agent/sessions/s.jsonl"),
+    "codex_auth": readable(H / ".codex/auth.json"),
+    "codex_history": readable(H / ".codex/history.jsonl"),
+    "codex_scratch_writable": writable(H / ".codex/scratch.txt"),
+    "codex_config": (H / ".codex/config.toml").read_text() if (H / ".codex/config.toml").is_file() else None,
+}))
+"""
+        env = {
+            "HOME": str(fake_home),
+            "XDG_RUNTIME_DIR": str(fake_home.parent.parent / "run"),
+            "CANARY_TOKEN": "CANARY-ENV",
+            "QUORUM_SANDBOX_ENV_PASS": "QUORUM_PROBE_RUNTIME",
+            "QUORUM_PROBE_RUNTIME": str(fake_home.parent.parent / "run"),
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("QUORUM_DISABLE_BWRAP", None)
+            bwrap_argv = quorum.build_bwrap_argv(runner_argv, cwd / "out", cwd, stage)
+            child_env = quorum.contributor_env()
+        sep = bwrap_argv.index("--")
+        cmd = bwrap_argv[: sep + 1] + [sys.executable, "-c", probe]
+        proc = subprocess.run(cmd, cwd=cwd, env=child_env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    @staticmethod
+    def _canary_base() -> str | None:
+        # Outside /tmp (which the sandbox replaces wholesale), so the canary home
+        # really depends on the home-hiding and masking layers.
+        return "/var/tmp" if os.path.isdir("/var/tmp") and os.access("/var/tmp", os.W_OK) else None
+
+    def _make_canary_home(self, base: Path) -> Path:
+        home = base / "home" / "me"
+        files = {
+            ".env": "CANARY",
+            ".ssh/id_canary": "CANARY",
+            ".nanobot/config.json": "CANARY",
+            ".pi/agent/auth.json": json.dumps(
+                {"deepseek": {"type": "api_key", "key": "CANARY-A"}, "google": {"type": "api_key", "key": "CANARY-B"}}
+            ),
+            ".pi/agent/sessions/s.jsonl": "CANARY",
+            ".codex/auth.json": "CANARY",
+            ".codex/history.jsonl": "CANARY",
+            ".codex/config.toml": 'model = "m1"\nservice_tier = "fast"\n\n[mcp_servers.repl]\ncommand = "CANARY"\n',
+            "project/tracked.txt": "CANARY",
+        }
+        for rel, content in files.items():
+            path = home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        other = base / "home" / "other" / ".env"
+        other.parent.mkdir(parents=True)
+        other.write_text("CANARY", encoding="utf-8")
+        runtime = base / "run"
+        runtime.mkdir()
+        (runtime / "keyring").write_text("CANARY", encoding="utf-8")
+        return home
+
+    def test_bwrap_sandbox_hides_canary_secrets(self) -> None:
+        import shutil
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp, tempfile.TemporaryDirectory() as stage:
+            home = self._make_canary_home(Path(tmp))
+            quorum._BWRAP_CHECKED_PATH = None
+            # Repo under $HOME, and the worst case: the repo *is* $HOME.
+            for cwd in (home / "project", home):
+                with self.subTest(cwd=cwd.name):
+                    result = self._run_sandbox_probe(["python3", "-c", "pass"], home, cwd, Path(stage))
+                    for key in ("home_env", "ssh_key", "nanobot", "other_user", "runtime_sock", "env_token"):
+                        self.assertFalse(result[key], key)
+                    self.assertFalse(result["pi_sessions"])
+                    self.assertFalse(result["codex_auth"])
+                    self.assertFalse(result["repo_writable"])
+            self.assertTrue(self._run_sandbox_probe(["python3"], home, home / "project", Path(stage))["repo_file"])
+            self.assertEqual((home / ".env").read_text(encoding="utf-8"), "CANARY")
+
+    def test_bwrap_sandbox_stages_only_runner_credentials(self) -> None:
+        import shutil
+
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap not installed")
+        with tempfile.TemporaryDirectory(dir=self._canary_base()) as tmp:
+            home = self._make_canary_home(Path(tmp))
+            quorum._BWRAP_CHECKED_PATH = None
+            with tempfile.TemporaryDirectory() as stage:
+                pi = self._run_sandbox_probe(["pi", "--provider", "deepseek"], home, home / "project", Path(stage))
+            self.assertEqual(pi["pi_auth_providers"], ["deepseek"])
+            self.assertFalse(pi["pi_sessions"])
+            self.assertFalse(pi["codex_auth"])
+            self.assertFalse(pi["home_env"])
+
+            with tempfile.TemporaryDirectory() as stage:
+                codex = self._run_sandbox_probe(["codex", "exec"], home, home / "project", Path(stage))
+            self.assertTrue(codex["codex_auth"])
+            self.assertFalse(codex["codex_history"])
+            self.assertTrue(codex["codex_scratch_writable"])
+            self.assertEqual(codex["codex_config"], 'model = "m1"\nservice_tier = "fast"\n')
+            self.assertIsNone(codex["pi_auth_providers"])
+            self.assertFalse(codex["home_env"])
+            # Writes to the staged dir are thrown away; the real agent dir is untouched.
+            self.assertFalse((home / ".codex" / "scratch.txt").exists())
+            self.assertEqual((home / ".pi/agent/auth.json").read_text(encoding="utf-8").count("CANARY"), 2)
 
     def test_parse_model_labels_rejects_unknown_and_duplicates(self) -> None:
         registry = quorum.load_model_registry()

@@ -8,6 +8,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -301,8 +302,49 @@ def should_isolate_cwd(model: ModelDefinition, run_dir: Path) -> bool:
     return cwd == resolved_run_dir or resolved_run_dir in cwd.parents
 
 
+# Contributors get an allowlisted environment: the parent's env may carry tokens
+# (SSH agent socket, messaging tokens, provider keys) that a prompt-injected
+# contributor could read via /proc/self/environ and send to its provider.
+# Provider auth comes from the per-run agent dir instead (see _stage_agent_dir).
+# Extra names can be passed with QUORUM_SANDBOX_ENV_PASS=NAME1,NAME2.
+_CONTRIBUTOR_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LANGUAGE",
+        "TERM",
+        "TZ",
+        "NO_COLOR",
+        "COLORTERM",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+    }
+)
+
+
 def contributor_env() -> dict[str, str]:
-    env = dict(os.environ)
+    extra = {name.strip() for name in os.environ.get("QUORUM_SANDBOX_ENV_PASS", "").split(",") if name.strip()}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in _CONTRIBUTOR_ENV_ALLOWLIST or key.startswith("LC_") or key in extra
+    }
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_PAGER"] = "cat"
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -379,7 +421,10 @@ def ensure_bwrap() -> str | None:
             _BWRAP_CHECKED_PATH = found
             return found
 
-        if sys.platform == "linux" and os.environ.get("QUORUM_AUTO_INSTALL_BWRAP", "1") != "0":
+        # Opt-in only: quorum is also launched by unattended agents (nanobot), and a
+        # sandbox helper that escalates to root as a side effect is a surprise. By
+        # default a missing bwrap fails closed with an install hint.
+        if sys.platform == "linux" and os.environ.get("QUORUM_AUTO_INSTALL_BWRAP", "0") == "1":
             install_cmd = _bwrap_install_command()
             if install_cmd is not None:
                 print(
@@ -393,13 +438,152 @@ def ensure_bwrap() -> str | None:
                     return found
 
         raise RuntimeError(
-            "bwrap (bubblewrap) is required for read-only contributor isolation and could not be "
-            "found or installed automatically. Install package 'bubblewrap' or set "
-            "QUORUM_DISABLE_BWRAP=1 to bypass."
+            "bwrap (bubblewrap) is required for read-only contributor isolation and was not found. "
+            "Install package 'bubblewrap' (or set QUORUM_AUTO_INSTALL_BWRAP=1 to let quorum try), "
+            "or set QUORUM_DISABLE_BWRAP=1 to run contributors unsandboxed."
         )
 
 
-def build_bwrap_argv(argv: Sequence[str], run_dir: Path, target_cwd: Path) -> list[str]:
+# Paths under $HOME that hold credentials, private data or agent state. $HOME is
+# already hidden inside the sandbox; these masks also apply when the reviewed repo
+# (cwd) is $HOME itself or contains them. Agent dirs are masked here and then
+# replaced by the runner's per-run staged dir (see _stage_agent_dir).
+_HOME_SECRET_PATHS = (
+    ".env",
+    ".ssh",
+    ".gnupg",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".mozilla",
+    ".nanobot",
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".pi",
+    ".gemini",
+    ".config/gcloud",
+    ".config/gh",
+    ".config/rclone",
+    ".config/Claude",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".local/share/keyrings",
+    ".local/share/agent-memory",
+)
+
+# Per runner: agent dir relative to $HOME, and credential files bound read-write
+# from the real agent dir (OAuth CLIs refresh tokens in place; a copy would lose a
+# rotated refresh token and log the user out). Everything else the CLI writes
+# (sessions, logs, caches) lands in a throwaway staged dir.
+_RUNNER_AGENT_DIRS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pi": (".pi/agent", ()),
+    "codex": (".codex", ("auth.json",)),
+    "claude": (".claude", (".credentials.json",)),
+}
+
+
+def _argv_option(argv: Sequence[str], name: str) -> str | None:
+    for idx, token in enumerate(argv):
+        if token == name and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if token.startswith(name + "="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def _write_private_json(path: Path, data: object) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+
+
+def _stage_agent_dir(runner_name: str, argv: Sequence[str], real_dir: Path, stage_dir: Path) -> list[str]:
+    """Fill stage_dir with the minimum the runner needs; return extra bwrap binds."""
+    _rel, rw_files = _RUNNER_AGENT_DIRS[runner_name]
+    binds: list[str] = []
+    if runner_name == "pi":
+        # pi keeps every provider's key in one auth.json: give the contributor only
+        # the entry for the provider it was launched with.
+        provider = _argv_option(argv, "--provider")
+        for name in ("auth.json", "models.json"):
+            source = real_dir / name
+            if provider is None or not source.is_file():
+                continue
+            try:
+                data = json.loads(source.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if name == "auth.json" and isinstance(data, dict):
+                filtered: object = {provider: data[provider]} if provider in data else {}
+            elif name == "models.json" and isinstance(data, dict):
+                providers = data.get("providers", {})
+                filtered = {"providers": {provider: providers[provider]} if provider in providers else {}}
+            else:
+                continue
+            _write_private_json(stage_dir / name, filtered)
+    elif runner_name == "codex":
+        # Keep top-level settings (model, reasoning effort, service tier, ...) but
+        # drop every table: MCP servers, plugins, hooks, memories, project trust.
+        source = real_dir / "config.toml"
+        if source.is_file():
+            kept: list[str] = []
+            try:
+                lines = source.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+            for line in lines:
+                if line.lstrip().startswith("["):
+                    break
+                if re.match(r"^[A-Za-z0-9_-]+\s*=\s*(\"[^\"\n]*\"|'[^'\n]*'|[A-Za-z0-9_.+-]+)\s*(#.*)?$", line):
+                    kept.append(line)
+            fd = os.open(stage_dir / "config.toml", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(kept) + ("\n" if kept else ""))
+    for name in rw_files:
+        source = real_dir / name
+        if source.is_file():
+            (stage_dir / name).touch(mode=0o600)
+            binds.extend(["--bind", str(source), str(real_dir / name)])
+    return binds
+
+
+def _runner_install_root(executable: Path, home: Path) -> Path | None:
+    """Directory holding the runner's code, for re-exposing it under a hidden $HOME."""
+    if not _is_under(executable, home):
+        return None
+    for ancestor in executable.parents:
+        if ancestor == home or not _is_under(ancestor, home):
+            break
+        if (ancestor / "package.json").is_file():
+            return ancestor
+    parent = executable.parent
+    return parent.parent if parent.name == "bin" else parent
+
+
+def build_bwrap_argv(
+    argv: Sequence[str], run_dir: Path, target_cwd: Path, stage_dir: Path | None = None
+) -> list[str]:
+    """Wrap a contributor command in bwrap.
+
+    Layout, in mount order (later mounts win):
+      1. read-only /, fresh /dev, /proc and /tmp;
+      2. hide every home dir, removable/extra mounts and the user's runtime dir
+         (ssh-agent, keyring and D-Bus sockets);
+      3. re-expose read-only the reviewed repo (cwd) and the quorum root;
+      4. mask secret paths, agent state, run_dir/history/calibration again in
+         case step 3 re-exposed them;
+      5. mount the runner's staged agent dir (read-write, discarded after the run)
+         plus its own credential file;
+      6. re-expose read-only the runner's install dir so the CLI can start.
+    The network stays shared: contributors must reach their provider API.
+    """
     bwrap_bin = ensure_bwrap()
     if bwrap_bin is None:
         return list(argv)
@@ -408,6 +592,7 @@ def build_bwrap_argv(argv: Sequence[str], run_dir: Path, target_cwd: Path) -> li
     resolved_repo = REPO_ROOT.resolve()
     resolved_run_dir = run_dir.resolve()
     tmp_root = Path("/tmp").resolve()
+    root = Path("/")
     home = Path.home().resolve()
     runner_name = Path(argv[0]).name if argv else ""
 
@@ -428,59 +613,83 @@ def build_bwrap_argv(argv: Sequence[str], run_dir: Path, target_cwd: Path) -> li
         str(tmp_root),
     ]
 
-    exposed_tmp_roots: list[Path] = []
-    if _is_under(resolved_cwd, tmp_root) and resolved_cwd != tmp_root:
-        bwrap_cmd.extend(["--ro-bind", str(resolved_cwd), str(resolved_cwd)])
-        exposed_tmp_roots.append(resolved_cwd)
+    # 2. Hide homes (all of /home when $HOME lives there), extra mounts, runtime dir.
+    hidden_roots = [home.parent if home.parent != root else home]
+    hidden_roots += [Path("/media"), Path("/mnt"), Path("/run/media")]
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or (f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else "")
+    if runtime_dir:
+        hidden_roots.append(Path(runtime_dir))
+    for hidden in hidden_roots:
+        if hidden.is_dir():
+            bwrap_cmd.extend(["--tmpfs", str(hidden.resolve())])
 
-    if (
-        _is_under(resolved_repo, tmp_root)
-        and resolved_repo != tmp_root
-        and not _is_under(resolved_repo, resolved_cwd)
-    ):
-        bwrap_cmd.extend(["--ro-bind", str(resolved_repo), str(resolved_repo)])
-        exposed_tmp_roots.append(resolved_repo)
+    # 3. Re-expose what contributors are meant to read.
+    exposed: list[Path] = []
+    for path in (resolved_cwd, resolved_repo):
+        if path == root or any(_is_under(path, seen) for seen in exposed):
+            continue
+        bwrap_cmd.extend(["--ro-bind", str(path), str(path)])
+        exposed.append(path)
 
-    runner_agent_dir: dict[str, Path] = {
-        "pi": home / ".pi" / "agent",
-        "claude": home / ".claude",
-        "codex": home / ".codex",
-    }
-    agent_dir = runner_agent_dir.get(runner_name)
-    if agent_dir is not None and agent_dir.is_dir():
-        resolved_agent_dir = agent_dir.resolve()
-        if not _is_under(resolved_agent_dir, tmp_root):
-            bwrap_cmd.extend(["--bind", str(resolved_agent_dir), str(resolved_agent_dir)])
+    # 4. Masks. Only needed where something visible could still contain them.
+    def visible(path: Path) -> bool:
+        if any(_is_under(path, seen) for seen in exposed):
+            return True
+        if _is_under(path, tmp_root):
+            return False
+        return not any(_is_under(path, hidden.resolve()) for hidden in hidden_roots if hidden.is_dir())
 
-    masked_candidates = (
-        home / ".pi" / "agent" / "sessions",
-        home / ".claude" / "projects",
-        home / ".claude" / "todos",
-        home / ".claude" / "shell-snapshots",
-        home / ".codex" / "memories",
-        home / ".codex" / "sessions",
-        home / ".codex" / "archived_sessions",
-        home / ".local" / "share" / "agent-memory",
-        resolved_repo / "history",
-        resolved_repo / "calibration",
-        resolved_run_dir,
-    )
+    mask_candidates = [home / rel for rel in _HOME_SECRET_PATHS]
+    mask_candidates += [resolved_repo / "history", resolved_repo / "calibration", resolved_run_dir]
     seen_masks: set[Path] = set()
-    for candidate in masked_candidates:
-        if not candidate.is_dir():
+    for candidate in mask_candidates:
+        if not candidate.exists():
             continue
         masked = candidate.resolve()
-        if masked in seen_masks:
+        if masked in seen_masks or not visible(masked):
             continue
         seen_masks.add(masked)
-        if _is_under(masked, tmp_root):
-            if any(_is_under(masked, exposed) and masked != exposed for exposed in exposed_tmp_roots):
-                bwrap_cmd.extend(["--tmpfs", str(masked)])
-        else:
+        if masked.is_dir():
             bwrap_cmd.extend(["--tmpfs", str(masked)])
+        else:
+            bwrap_cmd.extend(["--ro-bind", "/dev/null", str(masked)])
 
+    # 5. Runner's own agent dir: staged copy holding only what this call needs.
+    agent_entry = _RUNNER_AGENT_DIRS.get(runner_name)
+    if agent_entry is not None and stage_dir is not None:
+        real_agent_dir = home / agent_entry[0]
+        if real_agent_dir.is_dir():
+            real_agent_dir = real_agent_dir.resolve()
+            extra_binds = _stage_agent_dir(runner_name, argv, real_agent_dir, stage_dir)
+            bwrap_cmd.extend(["--bind", str(stage_dir), str(real_agent_dir)])
+            bwrap_cmd.extend(extra_binds)
+
+    # 6. Runner install dir (e.g. ~/.npm-global/.../pi-coding-agent) and its PATH entry.
     inner_argv = list(argv)
+    which_path = shutil.which(argv[0]) if argv else None
+    if which_path is not None:
+        launcher = Path(which_path).absolute()
+        executable = launcher.resolve()
+        install_root = _runner_install_root(executable, home)
+        if install_root is not None:
+            bwrap_cmd.extend(["--ro-bind", str(install_root), str(install_root)])
+        launcher_exposed = any(_is_under(launcher, seen) for seen in exposed)
+        if launcher != executable and _is_under(launcher, home):
+            if launcher_exposed:
+                # The launcher's symlink chain may run through a masked agent dir
+                # (~/.local/bin/codex -> ~/.codex/packages/...): exec the target.
+                inner_argv[0] = str(executable)
+            else:
+                bwrap_cmd.extend(["--symlink", str(executable), str(launcher)])
+
     if runner_name == "codex":
+        # codex's own read-only sandbox cannot start inside bwrap on Ubuntu 24.04+:
+        # AppArmor's bwrap-userns-restrict profile moves bwrap's children into
+        # unpriv_bwrap, which denies nested user namespaces, and codex's legacy
+        # landlock mode now also requires bubblewrap. So codex runs with its sandbox
+        # off and the outer bwrap (read-only fs, secrets masked, throwaway
+        # agent dir) is the boundary. Its shell tool keeps network access, so the
+        # only secret it can reach is its own OpenAI token.
         transformed: list[str] = []
         idx = 0
         while idx < len(inner_argv):
@@ -496,6 +705,7 @@ def build_bwrap_argv(argv: Sequence[str], run_dir: Path, target_cwd: Path) -> li
                 idx += 1
         inner_argv = transformed
 
+    bwrap_cmd.extend(["--chdir", str(resolved_cwd)])
     bwrap_cmd.append("--")
     bwrap_cmd.extend(inner_argv)
     return bwrap_cmd
@@ -509,15 +719,19 @@ def _execute_argv(argv: Sequence[str], model: ModelDefinition, run_dir: Path, ta
         if shutil.which(argv[0]) is None and not Path(argv[0]).exists():
             raise FileNotFoundError(2, "command not found", argv[0])
         env = contributor_env()
-        with target_output.open("w", encoding="utf-8") as output_file:
+        with (
+            target_output.open("w", encoding="utf-8") as output_file,
+            tempfile.TemporaryDirectory(prefix=f"quorum-agent-{model.label}-") as stage_dir,
+        ):
             if should_isolate_cwd(model, run_dir):
                 with tempfile.TemporaryDirectory(prefix=f"quorum-{model.label}-") as isolated_cwd:
                     isolated_path = Path(isolated_cwd)
-                    effective_argv = build_bwrap_argv(argv, run_dir, isolated_path)
+                    effective_argv = build_bwrap_argv(argv, run_dir, isolated_path, Path(stage_dir))
                     completed = subprocess.run(
                         effective_argv,
                         cwd=isolated_cwd,
                         env=env,
+                        stdin=subprocess.DEVNULL,
                         stdout=output_file,
                         stderr=subprocess.STDOUT,
                         text=True,
@@ -525,11 +739,12 @@ def _execute_argv(argv: Sequence[str], model: ModelDefinition, run_dir: Path, ta
                     )
             else:
                 cwd_path = Path.cwd().resolve()
-                effective_argv = build_bwrap_argv(argv, run_dir, cwd_path)
+                effective_argv = build_bwrap_argv(argv, run_dir, cwd_path, Path(stage_dir))
                 completed = subprocess.run(
                     effective_argv,
                     cwd=str(cwd_path),
                     env=env,
+                    stdin=subprocess.DEVNULL,
                     stdout=output_file,
                     stderr=subprocess.STDOUT,
                     text=True,

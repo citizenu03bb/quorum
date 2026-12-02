@@ -9,7 +9,7 @@ Single-model consultations suffer from framing absorption, correlated blind spot
 Quorum enforces four structural invariants:
 
 1. **Pre-launch question audit**: Before invoking any model, the question is audited against authoritative project specifications to eliminate smuggled assumptions, unverified carrier terms, and double-interpretation phrasing.
-2. **Blind, isolated Round 1 with read-only repo & Git harnesses**: Every contributor model runs in parallel inside a `bwrap --ro-bind / /` read-only kernel sandbox (which masks `run_dir`, `history/`, `calibration/`, and agent memory directories via `--tmpfs` and sets `GIT_OPTIONAL_LOCKS=0`), equipped with strictly read-only file and Git inspection tools (`pi --tools read,grep,find,ls,git --extension git-readonly.ts`, `codex exec -s read-only`, `claude --safe-mode --tools Read,Grep,Glob,Bash --allowedTools ...`).
+2. **Blind, isolated Round 1 with read-only repo & Git harnesses**: Every contributor model runs in parallel inside a `bwrap` sandbox: the filesystem is read-only, every home directory, `/media`, `/mnt` and the user's runtime dir (ssh-agent, keyring, D-Bus sockets) are hidden, and only the reviewed repo and the quorum root are mounted back (read-only), with `run_dir`, `history/`, `calibration/`, agent state and credential paths (`~/.ssh`, `~/.env`, `~/.nanobot`, cloud CLIs, ...) masked again in case the repo is `$HOME`. Each CLI gets a throwaway agent dir holding only its own credential (pi: the one provider entry from `auth.json`; codex: `auth.json` plus top-level `config.toml` settings; claude: `.credentials.json`), and an allowlisted environment (`QUORUM_SANDBOX_ENV_PASS=NAME,...` adds names). The network stays shared, since contributors must reach their provider. Inside bwrap codex runs with `-s danger-full-access`: its own sandbox cannot nest under Ubuntu's AppArmor userns restriction, so the outer bwrap is the boundary. Contributors use strictly read-only file and Git inspection tools (`pi --tools read,grep,find,ls,git --extension git-readonly.ts`, `codex exec -s read-only`, `claude --safe-mode --tools Read,Grep,Glob,Bash --allowedTools ...`). A missing `bwrap` fails closed; `QUORUM_AUTO_INSTALL_BWRAP=1` opts into installing it, `QUORUM_DISABLE_BWRAP=1` runs unsandboxed.
 3. **No voting or averaging**: Synthesis maps convergences and substantive divergences across 4 auditable layers (Convergences, Key Divergences, Opinionated Synthesizer Draft, and Verbatim citations). Crucially, **the synthesizer never contributes to the same run**.
 4. **Empirical outcome ledger**: After real-world validation, human outcomes (`accepted`, `partial`, `rejected`, `later-wrong`) are recorded in `outcome.md` and appended to a local JSONL calibration ledger (`calibration/ledger.jsonl`).
 
@@ -46,7 +46,7 @@ Quorum enforces four structural invariants:
 
 ## Default Contributor Lineup
 
-Defined in [`models.yaml`](models.yaml) (all wrapped in `bwrap --ro-bind / /` with `GIT_OPTIONAL_LOCKS=0` when `bwrap` is installed):
+Defined in [`models.yaml`](models.yaml) (all wrapped in the `bwrap` sandbox described above, with `GIT_OPTIONAL_LOCKS=0`):
 
 | Label | Provider | Default Model | Fallback (Quota/Error) | Read-Only File & Git Harness (`tool_policy: repo_tools`) |
 | :--- | :--- | :--- | :--- | :--- |
