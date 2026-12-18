@@ -82,6 +82,16 @@ ln -s "$(pwd)" ~/.claude/skills/quorum
 ln -s "$(pwd)" ~/.gemini/config/skills/quorum
 ```
 
+### Installed release and data folder
+
+`pip install` (not editable) packs only the code (`quorum.py`, `quorum_hostbroker.py`). The data stays in a folder of your choice, the **data folder**: `models.yaml`, `git-readonly.ts`, and the `history/` and `calibration/` outputs. Point the installed release at it with `QUORUM_HOME=DIR` or `quorum --home DIR run ...`; without either, quorum uses the folder holding `quorum.py`, so a repo checkout and `./quorum.sh` work as before.
+
+```bash
+QUORUM_HOME=~/Projects/quorum python3 -m quorum run /tmp/question.txt
+```
+
+The optional `hostbroker.plugins` entry point (`quorum_hostbroker`) runs `python -m quorum run` with the broker's own interpreter, so a pinned install runs the pinned code. Its `dir` option names the data folder only; new commits in that folder's checkout do not change the code that runs. They can still change `models.yaml` and `git-readonly.ts`.
+
 ## Usage
 
 ### 1. Run Round 1 (Blind Parallel Deliberation)
@@ -154,6 +164,7 @@ python3 quorum.py eval history/<run-id>
 
 | Variable | Description |
 | :--- | :--- |
+| `QUORUM_HOME` | Data folder (`models.yaml`, `git-readonly.ts`, `history/`, `calibration/`); default: the folder holding `quorum.py`. Same as `quorum --home DIR` |
 | `QUORUM_MODELS_PATH` | Override path to `models.yaml` |
 | `QUORUM_LEDGER_PATH` | Override destination path for `calibration/ledger.jsonl` |
 | `QUORUM_MODEL_CMD_<label>` | Override command template for contributor `<label>` in `quorum.py` |

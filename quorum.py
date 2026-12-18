@@ -27,8 +27,6 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parent
-MODEL_REGISTRY_PATH = REPO_ROOT / "models.yaml"
-LEDGER_PATH = REPO_ROOT / "calibration" / "ledger.jsonl"
 OUTCOME_STATUSES = ("accepted", "partial", "rejected", "later-wrong", "pending")
 ASSESSED_PLACEHOLDER = "YYYY-MM-DD"
 PROFILE_CONFIG: dict[str, dict[str, object]] = {
@@ -79,14 +77,24 @@ def relative(path: Path, base: Path) -> str:
     return path.relative_to(base).as_posix()
 
 
+def quorum_home() -> Path:
+    """Data folder: models.yaml, git-readonly.ts, history/ and calibration/.
+
+    QUORUM_HOME (or `quorum --home DIR`) points an installed release at a data
+    folder; without it the folder holding quorum.py is used, as in a repo checkout.
+    """
+    override = os.environ.get("QUORUM_HOME")
+    return Path(override).expanduser() if override else REPO_ROOT
+
+
 def model_registry_path() -> Path:
     override = os.environ.get("QUORUM_MODELS_PATH")
-    return Path(override) if override else MODEL_REGISTRY_PATH
+    return Path(override) if override else quorum_home() / "models.yaml"
 
 
 def ledger_path() -> Path:
     override = os.environ.get("QUORUM_LEDGER_PATH")
-    return Path(override) if override else LEDGER_PATH
+    return Path(override) if override else quorum_home() / "calibration" / "ledger.jsonl"
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -258,7 +266,7 @@ Pending.
 
 
 def substitute_prompt(argv: Sequence[str], prompt: str) -> list[str]:
-    quorum_root = str(REPO_ROOT)
+    quorum_root = str(quorum_home())
     return [item.replace("{quorum_root}", quorum_root).replace("{prompt}", prompt) for item in argv]
 
 
@@ -771,7 +779,7 @@ def _protected_paths() -> list[Path]:
     paths: list[Path] = []
     for rel in _HOME_SECRET_PATHS:
         paths += [home / rel, (home / rel).resolve()]
-    repo = REPO_ROOT.resolve()
+    repo = quorum_home().resolve()
     paths += [repo / "history", repo / "calibration"]
     if _STAGE_ROOT is not None:
         paths.append(_STAGE_ROOT)
@@ -1079,7 +1087,7 @@ def build_bwrap_argv(
         return list(argv)
 
     resolved_cwd = target_cwd.resolve()
-    resolved_repo = REPO_ROOT.resolve()
+    resolved_repo = quorum_home().resolve()
     resolved_run_dir = run_dir.resolve()
     home = Path.home().resolve()
     runner_name = Path(argv[0]).name if argv else ""
@@ -1694,7 +1702,7 @@ def run(
     q_hash = question_hash(question)
     run_id = make_run_id(q_hash)
     created_at = utc_now()
-    run_dir = output_dir if output_dir is not None else REPO_ROOT / "history" / run_id
+    run_dir = output_dir if output_dir is not None else quorum_home() / "history" / run_id
 
     if not force and ((run_dir / "run.json").exists() or (run_dir / "outcome.md").exists()):
         print(
@@ -1804,6 +1812,11 @@ def round_run(round_dir: Path) -> int:
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="quorum.py")
+    parser.add_argument(
+        "--home",
+        type=Path,
+        help="data folder with models.yaml and history/ (default: $QUORUM_HOME, else the folder of quorum.py)",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
     run_parser = subparsers.add_parser("run", help="run blind round-1 quorum")
     run_parser.add_argument("--models", help="comma-separated model labels to run")
@@ -1822,6 +1835,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.home is not None:
+        os.environ["QUORUM_HOME"] = str(args.home.expanduser().resolve())
     if args.command == "run":
         return run(args.question_file, args.output_dir, args.models, args.profile, force=args.force)
     if args.command == "round":

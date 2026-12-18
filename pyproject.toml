@@ -1,6 +1,6 @@
 [project]
 name = "agent-quorum"
-version = "1.1.0"
+version = "1.2.0"
 description = "Blind multi-LLM deliberation, divergence mapping, and empirical calibration runner for high-entropy architectural decisions"
 readme = "README.md"
 requires-python = ">=3.10"

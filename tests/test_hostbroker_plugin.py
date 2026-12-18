@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
-import stat
+import sys
 import tempfile
 import time
 import unittest
@@ -233,11 +234,14 @@ class TestQuorumRun(unittest.TestCase):
                     self.assertIsNotNone(plugin.RUN_ID_RE.fullmatch(run_id))
 
                     argv = popen_mock.call_args.args[0]
-                    self.assertEqual(argv[0], str(self.quorum_dir / "quorum.sh"))
-                    self.assertEqual(argv[1:3], ["--models", "gemini,codex-1.5"])
-                    self.assertEqual(argv[4], str(self.quorum_dir / "history" / run_id))
+                    self.assertEqual(argv[:4], [sys.executable, "-m", "quorum", "run"])
+                    self.assertEqual(argv[4:6], ["--models", "gemini,codex-1.5"])
+                    self.assertEqual(argv[7], str(self.quorum_dir / "history" / run_id))
+                    env = popen_mock.call_args.kwargs["env"]
+                    self.assertEqual(env["QUORUM_HOME"], str(self.quorum_dir))
+                    self.assertNotIn("PYTHONPATH", env)
 
-                    qfile = Path(argv[3])
+                    qfile = Path(argv[6])
                     self.assertEqual(qfile.read_text(), "Full test question\n")
                     self.assertEqual(popen_mock.call_args.kwargs["cwd"], str(state_dir / "runs" / run_id / "cwd"))
                     self.assertTrue(popen_mock.call_args.kwargs["start_new_session"])
@@ -319,33 +323,36 @@ class TestQuorumStatusAndRead(unittest.TestCase):
 
 
 class TestCheckPrereqs(unittest.TestCase):
-    def test_default_dir_finds_repo_quorum_sh(self):
+    @unittest.skipUnless((Path(plugin.__file__).resolve().parent / "models.yaml").is_file(),
+                         "plugin is an installed copy, not a repo checkout")
+    def test_default_dir_finds_repo_models_yaml(self):
         checks = plugin.check_prereqs({})
         self.assertEqual(len(checks), 1)
-        self.assertEqual(checks[0]["name"], "quorum.sh")
+        self.assertEqual(checks[0]["name"], "models.yaml")
         self.assertTrue(checks[0]["ok"], checks[0]["detail"])
 
-    def test_missing_non_executable_and_executable(self):
+    def test_missing_unreadable_and_present(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            # Missing
             res = plugin.check_prereqs({"dir": str(d)})
             self.assertFalse(res[0]["ok"])
             self.assertIn("not found", res[0]["detail"])
 
-            # Present but not executable
-            script = d / "quorum.sh"
-            script.write_text("#!/bin/sh\n")
-            script.chmod(0o644)
+            (d / "models.yaml").mkdir()
             res = plugin.check_prereqs({"dir": str(d)})
             self.assertFalse(res[0]["ok"])
-            self.assertIn("not executable", res[0]["detail"])
+            self.assertIn("not a readable file", res[0]["detail"])
 
-            # Executable
-            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+            (d / "models.yaml").rmdir()
+            (d / "models.yaml").write_text("models: {}\n")
             res = plugin.check_prereqs({"dir": str(d)})
             self.assertTrue(res[0]["ok"])
-            self.assertIn("executable found", res[0]["detail"])
+            self.assertIn("found at", res[0]["detail"])
+
+    def test_no_quorum_sh_needed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "models.yaml").write_text("models: {}\n")
+            self.assertTrue(plugin.check_prereqs({"dir": tmp})[0]["ok"])
 
 
 if __name__ == "__main__":

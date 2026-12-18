@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,8 @@ MODELS_RE = re.compile(r"^[a-z0-9.-]+(,[a-z0-9.-]+)*$")
 
 
 def _resolve_dir(options: dict | None = None) -> Path:
+    """Data folder (models.yaml, history/). The code that runs is always the
+    installed quorum module next to this plugin, never a copy in this folder."""
     raw = (options or {}).get("dir")
     if raw:
         return Path(str(raw)).expanduser()
@@ -42,30 +45,30 @@ META = {
             "type": "read_dir",
             "required": False,
             "default": str(Path(__file__).resolve().parent),
-            "description": "Directory containing quorum.sh and history/.",
+            "description": "Data folder with models.yaml (and git-readonly.ts); runs go to its history/. "
+            "Quorum's code is the installed agent-quorum release, not files from this folder.",
         },
     },
     "manual_steps": [
         "Configure API keys (e.g. OPENROUTER_API_KEY) in the broker env_file or environment.",
-        "Ensure quorum.sh and models.yaml are present in the configured quorum directory.",
+        "Point the dir option at a folder holding models.yaml (e.g. the quorum repo checkout).",
     ],
 }
 
 
 def check_prereqs(options: dict | None = None) -> list[dict]:
-    """Verify that quorum.sh exists and is executable in the configured dir."""
-    quorum_dir = _resolve_dir(options)
-    script = quorum_dir / "quorum.sh"
-    ok = script.is_file() and os.access(script, os.X_OK)
+    """Verify that models.yaml exists in the configured data folder."""
+    models = _resolve_dir(options) / "models.yaml"
+    ok = models.is_file() and os.access(models, os.R_OK)
     if ok:
-        detail = f"executable found at {script}"
-    elif script.exists():
-        detail = f"{script} is not executable"
+        detail = f"found at {models}"
+    elif models.exists():
+        detail = f"{models} is not a readable file"
     else:
-        detail = f"{script} not found"
+        detail = f"{models} not found"
     return [
         {
-            "name": "quorum.sh",
+            "name": "models.yaml",
             "ok": ok,
             "detail": detail,
         }
@@ -151,9 +154,13 @@ def register(broker, options: dict) -> None:
         empty_cwd.mkdir(parents=True, exist_ok=True)
         qfile = work / "question.txt"
         qfile.write_text(req["question"] + "\n")
-        env = {**os.environ, **core.env_file_values()}
+        env = {**os.environ, **core.env_file_values(), "QUORUM_HOME": str(quorum_dir)}
+        env.pop("PYTHONPATH", None)  # run the installed release, not a checkout on the path
         argv = [
-            str(quorum_dir / "quorum.sh"),
+            sys.executable,
+            "-m",
+            "quorum",
+            "run",
             *(["--models", models] if models else []),
             str(qfile),
             str(history / run_id),

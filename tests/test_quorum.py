@@ -11,6 +11,51 @@ import quorum
 
 
 class QuorumTestCase(unittest.TestCase):
+    def test_quorum_home_defaults_to_module_folder_and_honours_env(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QUORUM_HOME", None)
+            os.environ.pop("QUORUM_MODELS_PATH", None)
+            self.assertEqual(quorum.quorum_home(), quorum.REPO_ROOT)
+            self.assertEqual(quorum.model_registry_path(), quorum.REPO_ROOT / "models.yaml")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"QUORUM_HOME": tmp}):
+                os.environ.pop("QUORUM_MODELS_PATH", None)
+                os.environ.pop("QUORUM_LEDGER_PATH", None)
+                self.assertEqual(quorum.quorum_home(), Path(tmp))
+                self.assertEqual(quorum.model_registry_path(), Path(tmp) / "models.yaml")
+                self.assertEqual(quorum.ledger_path(), Path(tmp) / "calibration" / "ledger.jsonl")
+                self.assertEqual(
+                    quorum.substitute_prompt(["{quorum_root}/git-readonly.ts", "{prompt}"], "hi"),
+                    [f"{tmp}/git-readonly.ts", "hi"],
+                )
+
+    def test_home_option_sets_data_folder_for_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "data"
+            home.mkdir()
+            (home / "models.yaml").write_text(
+                "defaults:\n  contributors: [echo]\n"
+                "models:\n"
+                "  echo:\n"
+                "    provider: test\n"
+                "    model: echo\n"
+                "    command_template: [\"echo\", \"{prompt}\"]\n"
+                "    cost_tier: low\n"
+                "    tool_policy: no_tools\n",
+                encoding="utf-8",
+            )
+            question = Path(tmp) / "q.txt"
+            question.write_text("Question?\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"QUORUM_TEST_CMD_echo": "echo answer", "QUORUM_DISABLE_BWRAP": "1"}):
+                os.environ.pop("QUORUM_HOME", None)
+                os.environ.pop("QUORUM_MODELS_PATH", None)
+                code = quorum.main(["--home", str(home), "run", str(question)])
+                self.assertEqual(os.environ["QUORUM_HOME"], str(home.resolve()))
+            self.assertEqual(code, 0)
+            runs = list((home / "history").iterdir())
+            self.assertEqual(len(runs), 1)
+            self.assertTrue((runs[0] / "run.json").is_file())
+
     def test_default_model_registry_loads_and_validates(self) -> None:
         registry = quorum.load_model_registry()
         self.assertEqual(
