@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import stat
 import tempfile
@@ -10,8 +11,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hostbroker import approvals, core
-from hostbroker.core import Broker, settings
+HAS_HOSTBROKER = importlib.util.find_spec("hostbroker") is not None
+if HAS_HOSTBROKER:
+    from hostbroker import approvals, core
+    from hostbroker.core import Broker, settings
 
 import quorum_hostbroker as plugin
 
@@ -74,6 +77,7 @@ class TestRegistrationAndMeta(unittest.TestCase):
         self.assertIsInstance(plugin.META["manual_steps"], list)
         self.assertTrue(plugin.META["manual_steps"])
 
+    @unittest.skipUnless(HAS_HOSTBROKER, "nanobot-host-broker not installed")
     def test_tools_and_approval_kind(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -98,6 +102,7 @@ class TestRegistrationAndMeta(unittest.TestCase):
                 h.close()
 
 
+@unittest.skipUnless(HAS_HOSTBROKER, "nanobot-host-broker not installed")
 class TestQuorumRequest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -167,6 +172,7 @@ class TestQuorumRequest(unittest.TestCase):
             h.close()
 
 
+@unittest.skipUnless(HAS_HOSTBROKER, "nanobot-host-broker not installed")
 class TestQuorumRun(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -242,6 +248,7 @@ class TestQuorumRun(unittest.TestCase):
                     h.close()
 
 
+@unittest.skipUnless(HAS_HOSTBROKER, "nanobot-host-broker not installed")
 class TestQuorumStatusAndRead(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
