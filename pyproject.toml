@@ -20,9 +20,12 @@ dev = [
 [project.scripts]
 quorum = "quorum:main"
 
+[project.entry-points."hostbroker.plugins"]
+quorum = "quorum_hostbroker:register"
+
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["quorum"]
+py-modules = ["quorum", "quorum_hostbroker"]
